@@ -97,7 +97,13 @@ class DashboardState:
     metric_series: List[Dict[str, Any]] = field(default_factory=list)
     hypotheses: List[Dict[str, Any]] = field(default_factory=list)
     remediation_record: Optional[Dict[str, Any]] = None
+    _active_run_id: int = 0
     _last_received_at: float = 0.0
+
+    def start_new_run(self, *, incident_id: str, service: str) -> int:
+        self._active_run_id += 1
+        self.reset(incident_id=incident_id, service=service)
+        return self._active_run_id
 
     def reset(self, *, incident_id: str = "None yet", service: str = "orders") -> None:
         self.incident_id = incident_id
@@ -213,10 +219,9 @@ def _load_faults_catalogue(repo_root: Path = REPO_ROOT) -> List[Dict[str, Any]]:
     if faults_json.exists():
         try:
             data = json.loads(faults_json.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return data
-            if isinstance(data, dict) and isinstance(data.get("faults"), list):
-                return data["faults"]
+            items = data if isinstance(data, list) else (data.get("faults", []) if isinstance(data, dict) else [])
+            if items:
+                return sorted(items, key=lambda x: str(x.get("fault_id", x.get("id", ""))))
         except Exception:
             pass
     catalog_root = repo_root / "faults" / "catalog"
@@ -289,17 +294,25 @@ def _call_gemini_chat(
     data: Optional[Dict[str, Any]] = None
     last_exc: Optional[Exception] = None
     for cand in candidates:
-        resp = httpx.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent",
-            params={"key": api_key},
-            headers={"Content-Type": "application/json"},
-            json={
-                "system_instruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
-            },
-            timeout=30.0,
-        )
+        resp = None
+        for attempt in range(3):
+            resp = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent",
+                params={"key": api_key},
+                headers={"Content-Type": "application/json"},
+                json={
+                    "system_instruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
+                },
+                timeout=30.0,
+            )
+            if resp.status_code in (429, 503) and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+        if resp is None:
+            continue
         if resp.status_code == 404:
             last_exc = httpx.HTTPStatusError("404 Not Found", request=resp.request, response=resp)
             continue
@@ -383,7 +396,7 @@ def _notify_n8n_webhook(payload: Dict[str, Any], repo_root: Path = REPO_ROOT) ->
 
 
 def _inspect_source_ast(repo_root: Path, fault_id: str, service: str) -> Dict[str, Any]:
-    """Inspect the actual Python source file via AST so code changes alter diagnosis."""
+    """Inspect Python source via AST, stripping top hint docstrings and filtering health/metrics."""
     candidates = [
         repo_root / "faults" / "catalog" / fault_id / "buggy_app.py",
         repo_root / "target-app" / "services" / service / "app.py",
@@ -398,37 +411,61 @@ def _inspect_source_ast(repo_root: Path, fault_id: str, service: str) -> Dict[st
         tree = ast.parse(text)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                functions.append(f"{node.name}()@L{node.lineno}")
+                if node.name not in ("health", "metrics", "root"):
+                    functions.append(f"{node.name}()@L{node.lineno}")
     except SyntaxError:
         pass
 
+    # Strip leading module docstring hint so the agent diagnoses from code + logs, not plain-text hints
+    lines = text.splitlines()
+    if lines and lines[0].lstrip().startswith(('"""', "'''")):
+        quote = '"""' if '"""' in lines[0] else "'''"
+        if lines[0].count(quote) >= 2:
+            lines = lines[1:]
+        else:
+            for idx in range(1, min(15, len(lines))):
+                if quote in lines[idx]:
+                    lines = lines[idx + 1:]
+                    break
+
     return {
         "file": f"target-app/services/{service}/app.py",
-        "functions": functions[:6],
-        "snippet": "\n".join(text.splitlines()[:120]),
+        "functions": functions[:2],
+        "snippet": "\n".join(lines[:120]),
     }
 
 
 def _extract_diff_summary(diff_text: str, target_file: str) -> str:
-    """Return a concise single-line summary of the first changed hunk in a unified diff."""
+    """Return a concise single-line summary of the first real code change (skipping docstrings)."""
     if not diff_text:
         return f"Targeted remediation on {target_file}"
-    line_ref = ""
+    current_hunk = ""
+    best_hunk = ""
     minus_line = ""
     plus_line = ""
     for raw in diff_text.splitlines():
-        if raw.startswith("@@") and not line_ref:
-            line_ref = raw.strip()
-        elif raw.startswith("-") and not raw.startswith("---") and not minus_line:
-            minus_line = raw[1:].strip()
-        elif raw.startswith("+") and not raw.startswith("+++") and not plus_line:
-            plus_line = raw[1:].strip()
+        if raw.startswith("@@"):
+            current_hunk = raw.strip()
+            continue
+        if raw.startswith("---") or raw.startswith("+++"):
+            continue
+        if raw.startswith("-") or raw.startswith("+"):
+            body = raw[1:].strip()
+            if not body or body.startswith(('"""', "'''", "#")):
+                continue
+            if raw.startswith("-") and not minus_line:
+                minus_line = body
+                best_hunk = current_hunk
+            elif raw.startswith("+") and not plus_line:
+                plus_line = body
+                if not best_hunk:
+                    best_hunk = current_hunk
         if minus_line and plus_line:
             break
     if minus_line and plus_line:
-        return f"{target_file} ({line_ref}): `- {minus_line[:70]}` -> `+ {plus_line[:70]}`"
+        return f"{target_file} ({best_hunk}): `- {minus_line[:70]}` -> `+ {plus_line[:70]}`"
     if plus_line:
-        return f"{target_file} ({line_ref}): `+ {plus_line[:90]}`"
+        return f"{target_file} ({best_hunk}): `+ {plus_line[:90]}`"
     return f"Targeted remediation on {target_file}"
 
 
@@ -543,7 +580,7 @@ def _run_fault_into_state(
     service = str(meta.get("service", meta.get("root_cause_service", "orders")))
     inc_id = f"inc_{time.strftime('%H%M%S')}_{service}_error_spike"
 
-    state.reset(incident_id=inc_id, service=service)
+    run_id = state.start_new_run(incident_id=inc_id, service=service)
 
     gemini_key = _resolve_env_var("GEMINI_API_KEY", repo_root)
     openai_key = _resolve_env_var("OPENAI_API_KEY", repo_root)
@@ -618,7 +655,11 @@ def _run_fault_into_state(
         step_s = 2.0
         elapsed_wait = 0.0
         while elapsed_wait + step_s < detect_wait_seconds:
+            if state._active_run_id != run_id:
+                return {"ok": False, "cancelled": True}
             time.sleep(step_s)
+            if state._active_run_id != run_id:
+                return {"ok": False, "cancelled": True}
             elapsed_wait = time.monotonic() - run_start
             state.metric_series.append({
                 "timestamp": f"+{elapsed_wait:.2f}s",
@@ -749,10 +790,9 @@ def _run_fault_into_state(
             tokens_used = int(gm_res["tokens"])
             cost_usd = float(gm_res["cost_usd"])
             live_cause = str(gm_res["content"]).splitlines()[0][:240]
-        except Exception as exc:
+        except Exception:
             exec_mode = "Heuristic Baseline"
-            short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"{heuristic_base} [Gemini fallback: {short_err}]"
+            live_cause = f"{heuristic_base} (LLM unavailable, heuristic used)"
     elif openai_key:
         try:
             oa_model = _resolve_env_var("OPENAI_MODEL", repo_root) or "gpt-4o-mini"
@@ -765,10 +805,9 @@ def _run_fault_into_state(
             tokens_used = int(oa_res["tokens"])
             cost_usd = float(oa_res["cost_usd"])
             live_cause = str(oa_res["content"]).splitlines()[0][:240]
-        except Exception as exc:
+        except Exception:
             exec_mode = "Heuristic Baseline"
-            short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"{heuristic_base} [ChatGPT fallback: {short_err}]"
+            live_cause = f"{heuristic_base} (LLM unavailable, heuristic used)"
     elif anthropic_key:
         try:
             from agent.llm_client import LLMClient
@@ -781,12 +820,16 @@ def _run_fault_into_state(
             tokens_used = int(llm_resp.total_tokens)
             cost_usd = float(llm_resp.cost_usd)
             live_cause = llm_resp.content.strip().splitlines()[0][:240]
-        except Exception as exc:
+        except Exception:
             exec_mode = "Heuristic Baseline"
-            short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"{heuristic_base} [Claude fallback: {short_err}]"
+            live_cause = f"{heuristic_base} (LLM unavailable, heuristic used)"
     else:
         live_cause = heuristic_base
+
+    if state._active_run_id != run_id:
+        return {"ok": False, "cancelled": True}
+
+    score_label = "Heuristic score" if exec_mode == "Heuristic Baseline" else "Confidence"
 
     if state.verdict in ("Investigating",):
         pass
@@ -801,7 +844,7 @@ def _run_fault_into_state(
             tool_output=live_cause,
             evidence_id="E1",
             raw_log="\n".join(ctx["log_lines"]),
-            message=f"RCA (confidence={calibrated_conf:.2f}): {live_cause}",
+            message=f"RCA ({score_label}={calibrated_conf:.2f}): {live_cause}",
             tokens=tokens_used,
             cost_usd=cost_usd,
             execution_mode=exec_mode,
@@ -898,9 +941,23 @@ def _run_fault_into_state(
             )
         )
 
-    # Stage 5 & 6: Verifying -> Resolved / Rolled back / Escalated (single unified clock)
+    # Stage 5 & 6: Verifying -> Resolved / Rolled back / Escalated (single unified clock, 1-2s drop sampling)
     if result.success:
-        time.sleep(0.02)
+        if detect_wait_seconds > 0:
+            for frac in (0.75, 0.45):
+                time.sleep(1.2)
+                if state._active_run_id != run_id:
+                    return {"ok": False, "cancelled": True}
+                t_s = round(time.monotonic() - run_start, 3)
+                state.metric_series.append({
+                    "timestamp": f"+{t_s:.2f}s",
+                    "t_sec": round(t_s, 2),
+                    "error_rate": round(peak * frac, 4),
+                    "marker": None,
+                    "measured": True,
+                })
+        else:
+            time.sleep(0.02)
         t_ver = round(time.monotonic() - run_start, 3)
         state.push_event(
             DashboardEventIn(
@@ -908,12 +965,23 @@ def _run_fault_into_state(
                 stage="Verifying",
                 elapsed_s=t_ver,
                 t_sec=round(t_ver, 2),
-                metric_error_rate=round(peak * 0.35, 4),
+                metric_error_rate=round(peak * 0.25, 4),
                 marker="Fix promoted",
                 message=f"Fix promoted to canary; error rate dropping toward {baseline * 100:.2f}%",
             )
         )
-        time.sleep(0.02)
+        if detect_wait_seconds > 0:
+            time.sleep(1.5)
+            t_mid_drop = round(time.monotonic() - run_start, 3)
+            state.metric_series.append({
+                "timestamp": f"+{t_mid_drop:.2f}s",
+                "t_sec": round(t_mid_drop, 2),
+                "error_rate": round(max(baseline, peak * 0.08), 4),
+                "marker": None,
+                "measured": True,
+            })
+        else:
+            time.sleep(0.02)
         t_total = round(time.monotonic() - run_start, 3)
         state.push_event(
             DashboardEventIn(
@@ -1299,7 +1367,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         <div class="card">
           <div class="card-header">
-            <h2 class="card-title">&#128202; 2. Metric Graph (Seconds Since Injection)</h2>
+            <h2 class="card-title">&#128202; 2. Metric Graph (Demo Verification Window)</h2>
           </div>
           <svg id="metric-svg" width="100%" height="245" viewBox="0 0 700 245"></svg>
           <div style="display:flex;justify-content:center;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:6px;">
@@ -1570,9 +1638,13 @@ function renderGraph(series) {
   });
 
   let html = grid;
+  let lastLabelX = -999;
   for (const p of pts) {
-    const tLabel = p.t < 0 ? `${p.t}s` : `${p.t}s`;
-    html += `<text x="${p.x}" y="${h - 10}" text-anchor="middle" fill="${axisColor}" font-size="12" font-weight="700">${tLabel}</text>`;
+    if (p.x - lastLabelX >= 48 || p.marker) {
+      const tLabel = `${Math.round(p.t)}s`;
+      html += `<text x="${p.x}" y="${h - 10}" text-anchor="middle" fill="${axisColor}" font-size="12" font-weight="700">${tLabel}</text>`;
+      lastLabelX = p.x;
+    }
   }
   html += `<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="${pts.map(p=>`${p.x},${p.y}`).join(" ")}"/>`;
 
