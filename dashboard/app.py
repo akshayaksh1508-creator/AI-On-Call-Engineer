@@ -398,7 +398,7 @@ def _inspect_source_ast(repo_root: Path, fault_id: str, service: str) -> Dict[st
     return {
         "file": f"target-app/services/{service}/app.py",
         "functions": functions[:6],
-        "snippet": "\n".join(text.splitlines()[:45]),
+        "snippet": "\n".join(text.splitlines()[:120]),
     }
 
 
@@ -434,7 +434,7 @@ def _build_pre_llm_context(
     """Gather service_map, list_changes, query_logs (clustered), query_metrics, and git_diff BEFORE LLM."""
     from platform_api.fixture_client import FixtureClient
 
-    client = FixtureClient(repo_root=repo_root)
+    client = FixtureClient()
     try:
         smap = client.service_map()
     except Exception:
@@ -883,7 +883,7 @@ def _run_fault_into_state(
         "service": service,
     }
 
-    return {
+    result_payload = {
         "ok": True,
         "incident_id": inc_id,
         "verdict": state.verdict,
