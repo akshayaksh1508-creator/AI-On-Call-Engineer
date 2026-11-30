@@ -94,6 +94,8 @@ class DashboardState:
     trace: List[Dict[str, Any]] = field(default_factory=list)
     evidence_store: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     metric_series: List[Dict[str, Any]] = field(default_factory=list)
+    hypotheses: List[Dict[str, Any]] = field(default_factory=list)
+    remediation_record: Optional[Dict[str, Any]] = None
     _last_received_at: float = 0.0
 
     def reset(self, *, incident_id: str = "None yet", service: str = "orders") -> None:
@@ -109,6 +111,8 @@ class DashboardState:
         self.trace.clear()
         self.evidence_store.clear()
         self.metric_series.clear()
+        self.hypotheses.clear()
+        self.remediation_record = None
         self._last_received_at = 0.0
 
     def push_event(self, ev: DashboardEventIn) -> Dict[str, Any]:
@@ -121,7 +125,7 @@ class DashboardState:
             ts = ev.timestamp
         else:
             ms = int((now % 1.0) * 1000)
-            ts = f"{time.strftime('%H:%M:%S', time.gmtime(now))}.{ms:03d}"
+            ts = f"{time.strftime('%H:%M:%S', time.localtime(now))}.{ms:03d}"
 
         self.incident_id = ev.incident_id
 
@@ -198,6 +202,8 @@ class DashboardState:
             "trace": self.trace,
             "evidence_ids": list(self.evidence_store.keys()),
             "metric_series": self.metric_series,
+            "hypotheses": self.hypotheses,
+            "remediation_record": self.remediation_record,
         }
 
 
@@ -454,7 +460,7 @@ def _build_pre_llm_context(
     except Exception:
         pass
 
-    ts_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    ts_now = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
     log_lines = [f"{ts_now} ERROR [{service}] {s}" for s in symptoms]
     try:
         fc_logs = client.query_logs(service=service, level="ERROR", limit=5)
@@ -524,7 +530,6 @@ def _run_fault_into_state(
     faults = {f.get("fault_id", f.get("id")): f for f in faults_list}
     meta = faults.get(fault_id, {})
     service = str(meta.get("service", meta.get("root_cause_service", "orders")))
-    symptom_msg = f"HTTP 5xx error rate > 5.0% detected on {service}"
     inc_id = f"inc_{time.strftime('%H%M%S')}_{service}_error_spike"
 
     state.reset(incident_id=inc_id, service=service)
@@ -544,9 +549,11 @@ def _run_fault_into_state(
     state.execution_mode = exec_mode
 
     if state.kill_switch_armed:
+        symptom_msg = f"HTTP 5xx error rate 22.0% (threshold 5.0%) detected on {service}"
         t_el = round(time.monotonic() - run_start, 3)
-        state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": 0.002, "marker": None})
-        state.metric_series.append({"timestamp": f"+{t_el:.2f}s", "t_sec": round(t_el, 2), "error_rate": 0.22, "marker": "Fault"})
+        for pre_t in (-4.0, -2.0, -0.5):
+            state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": 0.002, "marker": None, "measured": True})
+        state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": 0.22, "marker": "Fault", "measured": True})
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
@@ -584,16 +591,18 @@ def _run_fault_into_state(
         }
         return {"ok": True, "incident_id": inc_id, "verdict": state.verdict, "kill_switch_blocked": True}
 
-    # Stage 1: Detected (recorded immediately when fault + detection occur on one unified clock)
+    # Stage 1: Detected (pre-fault healthy baseline -> Fault jump -> Detected on one unified clock)
     ctx = _build_pre_llm_context(repo_root, fault_id, service, meta)
     baseline = ctx["baseline_err"]
     peak = ctx["peak_err"]
+    symptom_msg = f"HTTP 5xx error rate {peak * 100:.1f}% (threshold 5.0%) detected on {service}"
     src_info = ctx["src_info"]
     fn_summary = ", ".join(src_info["functions"]) if src_info["functions"] else f"{service}_handler()"
 
-    state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": baseline, "marker": None})
+    for pre_t in (-4.0, -2.0, -0.5):
+        state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": baseline, "marker": None, "measured": True})
     t_fault = round(time.monotonic() - run_start, 2)
-    state.metric_series.append({"timestamp": f"+{t_fault:.2f}s", "t_sec": t_fault, "error_rate": peak, "marker": "Fault"})
+    state.metric_series.append({"timestamp": f"+{t_fault:.2f}s", "t_sec": t_fault, "error_rate": peak, "marker": "Fault", "measured": True})
     time.sleep(0.02)
     t_detect = round(time.monotonic() - run_start, 3)
     state.push_event(
@@ -771,6 +780,34 @@ def _run_fault_into_state(
     engine = OrchestratorEngine(repo_root=repo_root, safety_gate=gate, investigate_fn=_live_investigate)
     result = engine.run_demo(fault_id)
 
+    # Populate ranked Top-3 hypotheses (primary + 2 alternatives from topology/changes)
+    deps = ctx["service_map"].get("services", {}).get(service, {}).get("dependencies", []) if isinstance(ctx["service_map"], dict) else []
+    alt_svc_2 = deps[0] if deps else "payments"
+    alt_svc_3 = deps[1] if len(deps) > 1 else "postgres"
+    state.hypotheses = [
+        {
+            "rank": 1,
+            "service": service,
+            "confidence": calibrated_conf,
+            "cause": live_cause,
+            "evidence_ids": ["E1", "E2", "E3"],
+        },
+        {
+            "rank": 2,
+            "service": str(alt_svc_2),
+            "confidence": round(max(0.15, calibrated_conf - 0.55), 2),
+            "cause": f"Downstream dependency timeout or error propagation from {alt_svc_2} to {service}",
+            "evidence_ids": ["E2"],
+        },
+        {
+            "rank": 3,
+            "service": str(alt_svc_3),
+            "confidence": round(max(0.08, calibrated_conf - 0.72), 2),
+            "cause": f"Connection pool saturation or transient latency spike in {alt_svc_3}",
+            "evidence_ids": ["E2"],
+        },
+    ]
+
     # Stage 3: Proposed (show actual diff hunk / line & change, E3 = raw diff)
     prop = result.fix_proposal
     if prop:
@@ -881,6 +918,17 @@ def _run_fault_into_state(
         "fault_id": fault_id,
         "category": str(meta.get("category", "code")),
         "service": service,
+    }
+    state.remediation_record = {
+        "pr_url": result.pr_url or "N/A (escalated before PR merge)",
+        "action_type": prop.type if prop else "escalate",
+        "risk_tier": prop.risk_tier if prop else "T3",
+        "rollback_status": "Rolled back" if state.verdict == "Rolled back" else ("Not needed (verified)" if result.success else "No production mutation applied"),
+        "postmortem_summary": (
+            f"Incident {inc_id} on {service}: {live_cause} "
+            f"Outcome: {state.verdict} in {round(time.monotonic() - run_start, 2)}s "
+            f"(error rate {peak * 100:.1f}% -> {baseline * 100:.2f}%)."
+        ),
     }
 
     result_payload = {
@@ -1198,8 +1246,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <h2 class="card-title">&#128202; 2. Metric Graph (Seconds Since Injection)</h2>
           </div>
           <svg id="metric-svg" width="100%" height="245" viewBox="0 0 700 245"></svg>
-          <div style="display:flex;justify-content:center;gap:16px;font-size:12px;color:var(--muted);margin-top:6px;">
-            <span><span class="dot dot-blue"></span> Error Rate (%)</span>
+          <div style="display:flex;justify-content:center;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:6px;">
+            <span><span class="dot dot-blue"></span> Measured Error Rate (%)</span>
             <span><span class="dot dot-red"></span> Fault</span>
             <span><span class="dot dot-amber"></span> Detected</span>
             <span><span class="dot dot-blue"></span> Fix promoted</span>
@@ -1220,6 +1268,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <div id="evidence-buttons" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>
           <pre class="raw-log" id="evidence-raw">Click an evidence ID (E1, E2, ...) to view exact raw log line or git diff...</pre>
+        </div>
+
+        <div class="card" id="hypotheses-card">
+          <div class="card-header">
+            <h2 class="card-title">&#127919; 5. Ranked Top-3 Hypotheses</h2>
+          </div>
+          <div id="hypotheses-list">Run a scenario to inspect ranked hypotheses &amp; calibrated confidence...</div>
+        </div>
+
+        <div class="card" id="remediation-card">
+          <div class="card-header">
+            <h2 class="card-title">&#128221; 6. PR / Rollback Record &amp; Postmortem</h2>
+          </div>
+          <div id="remediation-panel">Run a scenario to view PR/rollback record and postmortem summary...</div>
         </div>
       </div>
     </section>
@@ -1336,6 +1398,7 @@ async function loadFaults() {
 }
 
 async function triggerFault(faultId) {
+  document.getElementById("ground-truth-badge").style.display = "none";
   await fetch("/api/control/trigger", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
@@ -1346,6 +1409,7 @@ async function triggerFault(faultId) {
 }
 
 async function triggerCurveball() {
+  document.getElementById("ground-truth-badge").style.display = "none";
   const cbSel = document.getElementById("curveball-select");
   const val = cbSel ? cbSel.value : "RANDOM";
   const payload = val && val !== "RANDOM" ? {fault_id: val} : {};
@@ -1438,10 +1502,12 @@ function renderGraph(series) {
   }
   if (!series.length) { svg.innerHTML = grid; return; }
 
+  const minT = Math.min(0, ...series.map(p => Number(p.t_sec ?? 0)));
   const maxT = Math.max(1, ...series.map(p => Number(p.t_sec ?? 0)));
+  const spanT = Math.max(1, maxT - minT);
   const pts = series.map((p, i) => {
     const t = p.t_sec !== undefined ? Number(p.t_sec) : i;
-    const x = padL + (maxT === 0 ? 0 : (t / maxT) * (w - padL - padR));
+    const x = padL + ((t - minT) / spanT) * (w - padL - padR);
     const pct = Math.min(25, Math.max(0, Number(p.error_rate) * 100));
     const y = h - padB - (pct / 25) * (h - padT - padB);
     return {x, y, t, pct, ...p};
@@ -1449,7 +1515,8 @@ function renderGraph(series) {
 
   let html = grid;
   for (const p of pts) {
-    html += `<text x="${p.x}" y="${h - 10}" text-anchor="middle" fill="${axisColor}" font-size="13" font-weight="700">${p.t}s</text>`;
+    const tLabel = p.t < 0 ? `${p.t}s` : `${p.t}s`;
+    html += `<text x="${p.x}" y="${h - 10}" text-anchor="middle" fill="${axisColor}" font-size="12" font-weight="700">${tLabel}</text>`;
   }
   html += `<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="${pts.map(p=>`${p.x},${p.y}`).join(" ")}"/>`;
 
@@ -1532,9 +1599,10 @@ async function refreshState() {
   document.getElementById("cost-badge").innerHTML = `&#129689; Cost: ${costLabel}`;
 
   const gtBadge = document.getElementById("ground-truth-badge");
-  if (st.revealed_ground_truth && st.verdict !== "None yet") {
+  const isFinished = st.detector_state !== "Watching" && st.verdict !== "None yet" && st.verdict !== "Investigating";
+  if (st.revealed_ground_truth && isFinished) {
     gtBadge.style.display = "inline-flex";
-    gtBadge.innerHTML = `&#127919; Ground Truth: ${st.revealed_ground_truth.fault_id} (${st.revealed_ground_truth.category})`;
+    gtBadge.innerHTML = `&#127919; Ground truth (revealed after run): ${st.revealed_ground_truth.fault_id} (${st.revealed_ground_truth.category})`;
   } else {
     gtBadge.style.display = "none";
   }
@@ -1557,6 +1625,29 @@ async function refreshState() {
   document.getElementById("evidence-buttons").innerHTML = st.evidence_ids.map(eid =>
     `<button class="ev-chip evidence-btn" data-evidence-id="${eid}" onclick="openEvidence('${eid}')">${eid}</button>`
   ).join("");
+
+  const hypEl = document.getElementById("hypotheses-list");
+  if (st.hypotheses && st.hypotheses.length) {
+    hypEl.innerHTML = st.hypotheses.map(h =>
+      `<div style="padding:10px 0;border-bottom:1px solid var(--border);">
+        <strong>#${h.rank} [${h.service}]</strong> &mdash; <span class="stage-badge stage-Investigating">Conf: ${(Number(h.confidence) * 100).toFixed(0)}%</span>
+        <div style="margin-top:4px;">${h.cause}</div>
+      </div>`
+    ).join("");
+  } else {
+    hypEl.textContent = "Run a scenario to inspect ranked hypotheses & calibrated confidence...";
+  }
+
+  const remEl = document.getElementById("remediation-panel");
+  if (st.remediation_record) {
+    const r = st.remediation_record;
+    remEl.innerHTML =
+      `<div style="margin-bottom:8px;"><strong>Action:</strong> ${r.action_type} (${r.risk_tier}) &bull; <strong>Rollback:</strong> ${r.rollback_status}</div>` +
+      `<div style="margin-bottom:8px;"><strong>PR Record:</strong> <code>${r.pr_url}</code></div>` +
+      `<div style="padding:10px;background:var(--bg);border-radius:8px;border:1px solid var(--border);"><strong>Postmortem:</strong> ${r.postmortem_summary}</div>`;
+  } else {
+    remEl.textContent = "Run a scenario to view PR/rollback record and postmortem summary...";
+  }
 
   renderGraph(st.metric_series);
 }

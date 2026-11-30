@@ -203,6 +203,20 @@ class TestWebControls(unittest.TestCase):
         gr_rec = next(p for p in st["metric_series"] if p.get("marker") == "Recovered")
         self.assertAlmostEqual(round(tl_res["elapsed_s"], 2), gr_rec["t_sec"], places=2)
 
+        self.assertIn("threshold 5.0%", tl_det["message"])
+        pre_fault = [p for p in st["metric_series"] if p["t_sec"] < 0]
+        self.assertGreaterEqual(len(pre_fault), 2)
+        self.assertTrue(all(p.get("measured") for p in pre_fault))
+
+        self.assertEqual(len(st["hypotheses"]), 3)
+        self.assertIsNotNone(st["remediation_record"])
+        self.assertIn("postmortem_summary", st["remediation_record"])
+
+        html = self.client.get("/").text
+        self.assertIn("Ground truth (revealed after run)", html)
+        self.assertIn("Ranked Top-3 Hypotheses", html)
+        self.assertIn("PR / Rollback Record", html)
+
 
 if __name__ == "__main__":
     unittest.main()
