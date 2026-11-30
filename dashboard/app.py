@@ -720,6 +720,13 @@ def _run_fault_into_state(
         f"Snippet:\n{src_info['snippet']}"
     )
 
+    clustered_summary = "; ".join(list(ctx["error_clusters"].keys())[:2]) or "error spike"
+    heuristic_base = (
+        f"Regression in {src_info['file']} ({fn_summary}): {clustered_summary}"
+        if fn_summary and src_info["functions"]
+        else f"Error cluster in {service}: {clustered_summary}"
+    )
+
     if gemini_key:
         try:
             gm_model = _resolve_env_var("GEMINI_MODEL", repo_root) or "gemini-3-flash-preview"
@@ -735,7 +742,7 @@ def _run_fault_into_state(
         except Exception as exc:
             exec_mode = "Heuristic Baseline"
             short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"Error cluster in {service} ({ctx['log_lines'][0].split(']', 1)[-1].strip()}) [Gemini fallback: {short_err}]"
+            live_cause = f"{heuristic_base} [Gemini fallback: {short_err}]"
     elif openai_key:
         try:
             oa_model = _resolve_env_var("OPENAI_MODEL", repo_root) or "gpt-4o-mini"
@@ -751,7 +758,7 @@ def _run_fault_into_state(
         except Exception as exc:
             exec_mode = "Heuristic Baseline"
             short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"Error cluster in {service} ({ctx['log_lines'][0].split(']', 1)[-1].strip()}) [ChatGPT fallback: {short_err}]"
+            live_cause = f"{heuristic_base} [ChatGPT fallback: {short_err}]"
     elif anthropic_key:
         try:
             from agent.llm_client import LLMClient
@@ -767,10 +774,9 @@ def _run_fault_into_state(
         except Exception as exc:
             exec_mode = "Heuristic Baseline"
             short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"Error cluster in {service} ({ctx['log_lines'][0].split(']', 1)[-1].strip()}) [Claude fallback: {short_err}]"
+            live_cause = f"{heuristic_base} [Claude fallback: {short_err}]"
     else:
-        symptom_hint = ctx["log_lines"][0].split("]", 1)[-1].strip() if ctx["log_lines"] else "error spike"
-        live_cause = f"Regression in {src_info['file']} ({fn_summary}): {symptom_hint}"
+        live_cause = heuristic_base
 
     state.push_event(
         DashboardEventIn(
