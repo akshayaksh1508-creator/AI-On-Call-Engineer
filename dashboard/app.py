@@ -880,8 +880,7 @@ def _run_fault_into_state(
 
     score_label = "Heuristic score" if exec_mode == "Heuristic Baseline" else "Confidence"
 
-    if state.verdict in ("Investigating",):
-        pass
+    time.sleep(0.01)
     t_rca_done = round(time.monotonic() - run_start, 3)
     state.push_event(
         DashboardEventIn(
