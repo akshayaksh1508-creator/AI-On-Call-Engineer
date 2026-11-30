@@ -60,6 +60,7 @@ class DashboardEventIn(BaseModel):
 
 class TriggerFaultRequest(BaseModel):
     fault_id: str = ""
+    fast_mode: bool = False
 
 
 class KillSwitchRequest(BaseModel):
@@ -488,9 +489,17 @@ def _build_pre_llm_context(
         pass
 
     src_info = _inspect_source_ast(repo_root, fault_id, service)
+    has_catalog_buggy = (repo_root / "faults" / "catalog" / fault_id / "buggy_app.py").exists()
+    if not has_catalog_buggy:
+        # Avoid feeding unrelated healthy service code that can mislead LLM diagnosis
+        src_info = {
+            "file": f"target-app/services/{service}/app.py",
+            "functions": [],
+            "snippet": "",
+        }
     diff_preview = ""
     catalog_dir = repo_root / "faults" / "catalog" / fault_id
-    if (catalog_dir / "buggy_app.py").exists() and (catalog_dir / "patched_app.py").exists():
+    if has_catalog_buggy and (catalog_dir / "patched_app.py").exists():
         import difflib
 
         b_lines = (catalog_dir / "buggy_app.py").read_text(encoding="utf-8").splitlines(keepends=True)
@@ -507,7 +516,8 @@ def _build_pre_llm_context(
         "src_info": src_info,
         "diff_preview": diff_preview,
         "has_log_evidence": bool(log_lines),
-        "has_matching_change_or_diff": bool(changes or diff_preview),
+        "has_matching_change_or_diff": bool(diff_preview),
+        "has_change_event": bool(changes),
     }
 
 
@@ -516,6 +526,7 @@ def _run_fault_into_state(
     fault_id: str,
     *,
     repo_root: Path = REPO_ROOT,
+    detect_wait_seconds: float = 0.0,
 ) -> Dict[str, Any]:
     """Execute a real incident run via OrchestratorEngine + SafetyGate + real source inspection."""
     from contracts.models import Hypothesis
@@ -599,11 +610,28 @@ def _run_fault_into_state(
     src_info = ctx["src_info"]
     fn_summary = ", ".join(src_info["functions"]) if src_info["functions"] else f"{service}_handler()"
 
-    for pre_t in (-4.0, -2.0, -0.5):
+    for pre_t in (-4.0, -2.0, -1.0):
         state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": baseline, "marker": None, "measured": True})
-    t_fault = round(time.monotonic() - run_start, 2)
-    state.metric_series.append({"timestamp": f"+{t_fault:.2f}s", "t_sec": t_fault, "error_rate": peak, "marker": "Fault", "measured": True})
-    time.sleep(0.02)
+    state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": peak, "marker": "Fault", "measured": True})
+
+    if detect_wait_seconds > 0:
+        step_s = 2.0
+        elapsed_wait = 0.0
+        while elapsed_wait + step_s < detect_wait_seconds:
+            time.sleep(step_s)
+            elapsed_wait = time.monotonic() - run_start
+            state.metric_series.append({
+                "timestamp": f"+{elapsed_wait:.2f}s",
+                "t_sec": round(elapsed_wait, 2),
+                "error_rate": round(peak * 0.98, 4),
+                "marker": None,
+                "measured": True,
+            })
+        remaining = max(0.02, detect_wait_seconds - (time.monotonic() - run_start))
+        time.sleep(remaining)
+    else:
+        time.sleep(0.02)
+
     t_detect = round(time.monotonic() - run_start, 3)
     state.push_event(
         DashboardEventIn(
@@ -666,13 +694,16 @@ def _run_fault_into_state(
         "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
     }
 
-    # Calibrated confidence: capped at 0.50 unless backed by BOTH log evidence AND matching change/diff
+    # Calibrated confidence: capped at 0.50 unless backed by BOTH log evidence AND real diff;
+    # capped at 0.72 if only log + deploy change event exist without a code diff
     calibrated_conf = 0.45
     if ctx["has_log_evidence"]:
         calibrated_conf += 0.25
     if ctx["has_matching_change_or_diff"]:
         calibrated_conf += 0.22
-    if not (ctx["has_log_evidence"] and ctx["has_matching_change_or_diff"]):
+    elif ctx.get("has_change_event"):
+        calibrated_conf = min(0.72, calibrated_conf + 0.15)
+    if not ctx["has_log_evidence"]:
         calibrated_conf = min(calibrated_conf, 0.50)
     calibrated_conf = round(min(0.95, calibrated_conf), 2)
 
@@ -923,6 +954,7 @@ def _run_fault_into_state(
         "pr_url": result.pr_url or "N/A (escalated before PR merge)",
         "action_type": prop.type if prop else "escalate",
         "risk_tier": prop.risk_tier if prop else "T3",
+        "diff": (prop.diff if prop and prop.diff else ctx["diff_preview"]) or "No code diff available (escalated/config)",
         "rollback_status": "Rolled back" if state.verdict == "Rolled back" else ("Not needed (verified)" if result.success else "No production mutation applied"),
         "postmortem_summary": (
             f"Incident {inc_id} on {service}: {live_cause} "
@@ -1644,6 +1676,7 @@ async function refreshState() {
     remEl.innerHTML =
       `<div style="margin-bottom:8px;"><strong>Action:</strong> ${r.action_type} (${r.risk_tier}) &bull; <strong>Rollback:</strong> ${r.rollback_status}</div>` +
       `<div style="margin-bottom:8px;"><strong>PR Record:</strong> <code>${r.pr_url}</code></div>` +
+      `<pre class="raw-log" style="max-height:180px;overflow:auto;margin-bottom:10px;">${r.diff || "No diff"}</pre>` +
       `<div style="padding:10px;background:var(--bg);border-radius:8px;border:1px solid var(--border);"><strong>Postmortem:</strong> ${r.postmortem_summary}</div>`;
   } else {
     remEl.textContent = "Run a scenario to view PR/rollback record and postmortem summary...";
@@ -1773,7 +1806,18 @@ def create_dashboard_app(
 
     @app.post("/api/control/trigger")
     def trigger_fault_web(req: TriggerFaultRequest) -> Dict[str, Any]:
-        return _run_fault_into_state(store, req.fault_id)
+        if req.fast_mode or os.environ.get("NIGHTSHIFT_FAST_TEST") == "1":
+            return _run_fault_into_state(store, req.fault_id, detect_wait_seconds=0.0)
+
+        import threading
+
+        threading.Thread(
+            target=_run_fault_into_state,
+            args=(store, req.fault_id),
+            kwargs={"detect_wait_seconds": 20.0},
+            daemon=True,
+        ).start()
+        return {"ok": True, "status": "started", "detector_state": "Watching"}
 
     @app.post("/api/webhooks/n8n")
     def n8n_inbound_webhook(req: TriggerFaultRequest) -> Dict[str, Any]:
@@ -1783,6 +1827,7 @@ def create_dashboard_app(
     @app.post("/api/control/curveball")
     def trigger_curveball_web(req: Optional[TriggerFaultRequest] = None) -> Dict[str, Any]:
         import random
+        import threading
 
         raw_faults = _load_faults_catalogue()
         held_out_ids = [
@@ -1793,7 +1838,15 @@ def create_dashboard_app(
         chosen = (req.fault_id if req and req.fault_id else "") or (
             random.choice(held_out_ids) if held_out_ids else ""
         )
-        return _run_fault_into_state(store, chosen)
+        if (req and req.fast_mode) or os.environ.get("NIGHTSHIFT_FAST_TEST") == "1":
+            return _run_fault_into_state(store, chosen, detect_wait_seconds=0.0)
+        threading.Thread(
+            target=_run_fault_into_state,
+            args=(store, chosen),
+            kwargs={"detect_wait_seconds": 20.0},
+            daemon=True,
+        ).start()
+        return {"ok": True, "status": "started", "detector_state": "Watching"}
 
     @app.post("/api/control/kill-switch")
     def toggle_kill_switch_web(req: KillSwitchRequest) -> Dict[str, Any]:

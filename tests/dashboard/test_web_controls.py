@@ -10,8 +10,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 class TestWebControls(unittest.TestCase):
     def setUp(self):
+        import os
+
+        self._prev_fast = os.environ.get("NIGHTSHIFT_FAST_TEST")
+        os.environ["NIGHTSHIFT_FAST_TEST"] = "1"
         self.app = create_dashboard_app()
         self.client = TestClient(self.app)
+
+    def tearDown(self):
+        import os
+
+        if self._prev_fast is None:
+            os.environ.pop("NIGHTSHIFT_FAST_TEST", None)
+        else:
+            os.environ["NIGHTSHIFT_FAST_TEST"] = self._prev_fast
 
     def test_initial_state_neutral_and_no_time_tabs(self):
         st = self.client.get("/api/state").json()
@@ -216,6 +228,16 @@ class TestWebControls(unittest.TestCase):
         self.assertIn("Ground truth (revealed after run)", html)
         self.assertIn("Ranked Top-3 Hypotheses", html)
         self.assertIn("PR / Rollback Record", html)
+
+    def test_scenario_07_sql_error_grounded_and_confidence_calibrated(self):
+        resp = self.client.post("/api/control/trigger", json={"fault_id": "fault_007_bad_sql_query"})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        # No catalog diff exists for fault_007 -> confidence capped <= 0.72 (never >= 0.90)
+        self.assertLessEqual(body["confidence"], 0.72)
+        st = self.client.get("/api/state").json()
+        top1 = st["hypotheses"][0]["cause"].lower()
+        self.assertTrue("sql" in top1 or "form" in top1 or "syntax" in top1, f"Unexpected RCA: {top1}")
 
 
 if __name__ == "__main__":
