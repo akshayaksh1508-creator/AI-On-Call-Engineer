@@ -646,24 +646,34 @@ def _run_fault_into_state(
         )
     )
 
-    # Stage 2: Investigating — run service_map, list_changes, query_logs (clustering), query_metrics BEFORE LLM
+    # Stage 2: Investigating — push timeline entry when first tool call starts,
+    # and run list_changes -> service_map -> query_logs (clustered) -> query_metrics BEFORE LLM
     time.sleep(0.02)
     t_inv = round(time.monotonic() - run_start, 3)
-    state.trace.append({
-        "step": len(state.trace) + 1,
-        "tool_name": "service_map",
-        "tool_args": {"service": service},
-        "tool_output": json.dumps(ctx["service_map"]),
-        "evidence_id": None,
-        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
-    })
+    state.push_event(
+        DashboardEventIn(
+            incident_id=inc_id,
+            stage="Investigating",
+            elapsed_s=t_inv,
+            message=f"Running list_changes, service_map, query_logs, and query_metrics on {service}...",
+            execution_mode=exec_mode,
+        )
+    )
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "list_changes",
         "tool_args": {"service": service, "limit": 3},
         "tool_output": json.dumps(ctx["changes"]),
         "evidence_id": None,
-        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+        "timestamp": time.strftime("%H:%M:%S", time.localtime()),
+    })
+    state.trace.append({
+        "step": len(state.trace) + 1,
+        "tool_name": "service_map",
+        "tool_args": {"service": service},
+        "tool_output": json.dumps(ctx["service_map"]),
+        "evidence_id": None,
+        "timestamp": time.strftime("%H:%M:%S", time.localtime()),
     })
     state.trace.append({
         "step": len(state.trace) + 1,
@@ -778,11 +788,14 @@ def _run_fault_into_state(
     else:
         live_cause = heuristic_base
 
+    if state.verdict in ("Investigating",):
+        pass
+    t_rca_done = round(time.monotonic() - run_start, 3)
     state.push_event(
         DashboardEventIn(
             incident_id=inc_id,
             stage="Investigating",
-            elapsed_s=t_inv,
+            elapsed_s=t_rca_done,
             tool_name="read_file",
             tool_args={"path": src_info["file"], "functions": src_info["functions"]},
             tool_output=live_cause,
@@ -1104,6 +1117,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .dot-blue { background: var(--blue); }
   .dot-amber { background: var(--amber); }
   .dot-slate { background: var(--muted); }
+  .spinner {
+    width: 12px; height: 12px; border: 2px solid var(--border); border-top-color: var(--blue);
+    border-radius: 50%; display: inline-block; animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .theme-btn {
     width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--border);
     background: var(--card); color: var(--text); cursor: pointer; font-size: 16px;
@@ -1625,7 +1643,11 @@ async function refreshState() {
 
   document.getElementById("inc-badge").innerHTML = `&#9889; Incident: ${st.incident_id}`;
   const vBadge = document.getElementById("verdict-badge");
-  vBadge.innerHTML = `&#10004; Verdict: ${st.verdict}`;
+  const isFinalVerdict = st.verdict.includes("Resolved") || st.verdict.includes("Escalated") || st.verdict.includes("Rolled back");
+  const verdictIcon = st.verdict === "Investigating" || isWatching
+    ? `<span class="spinner"></span>`
+    : (isFinalVerdict ? "&#10004;" : "&#8226;");
+  vBadge.innerHTML = `${verdictIcon} Verdict: ${st.verdict}`;
   vBadge.className = st.verdict.includes("Escalated") || st.verdict.includes("Rolled back")
     ? "pill status-pill-warn"
     : (st.verdict.includes("Resolved") ? "pill status-pill-pass" : "pill");

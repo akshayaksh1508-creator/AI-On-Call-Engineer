@@ -196,8 +196,9 @@ class TestWebControls(unittest.TestCase):
         st = self.client.get("/api/state").json()
 
         tool_names = [tr["tool_name"] for tr in st["trace"]]
-        for pre_tool in ("service_map", "list_changes", "query_logs", "query_metrics"):
+        for pre_tool in ("list_changes", "service_map", "query_logs", "query_metrics"):
             self.assertIn(pre_tool, tool_names)
+        self.assertLess(tool_names.index("list_changes"), tool_names.index("service_map"))
         self.assertLess(tool_names.index("query_logs"), tool_names.index("read_file"))
 
         e1 = self.client.get("/api/evidence/E1").json()
@@ -229,15 +230,34 @@ class TestWebControls(unittest.TestCase):
         self.assertIn("Ranked Top-3 Hypotheses", html)
         self.assertIn("PR / Rollback Record", html)
 
-    def test_scenario_07_sql_error_grounded_and_confidence_calibrated(self):
-        resp = self.client.post("/api/control/trigger", json={"fault_id": "fault_007_bad_sql_query"})
-        self.assertEqual(resp.status_code, 200)
-        body = resp.json()
-        # No catalog diff exists for fault_007 -> confidence capped <= 0.72 (never >= 0.90)
-        self.assertLessEqual(body["confidence"], 0.72)
-        st = self.client.get("/api/state").json()
-        top1 = st["hypotheses"][0]["cause"].lower()
-        self.assertTrue("sql" in top1 or "form" in top1 or "syntax" in top1, f"Unexpected RCA: {top1}")
+    def test_scenario_07_three_runs_cross_service_and_curveball_matrix(self):
+        # 1. Run Scenario 07 three times and verify consistent SQL/log-grounded RCA & calibrated confidence
+        for _ in range(3):
+            resp = self.client.post("/api/control/trigger", json={"fault_id": "fault_007_bad_sql_query"})
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertLessEqual(body["confidence"], 0.72)
+            st = self.client.get("/api/state").json()
+            top1 = st["hypotheses"][0]["cause"].lower()
+            self.assertTrue("sql" in top1 or "form" in top1 or "syntax" in top1, f"Unexpected RCA: {top1}")
+            self.assertEqual(len(st["hypotheses"]), 3)
+            self.assertIsNotNone(st["remediation_record"])
+
+        # 2. Cross-service scenario
+        cross = self.client.post(
+            "/api/control/trigger",
+            json={"fault_id": "fault_017_symptom_gw_cause_payments"},
+        )
+        self.assertEqual(cross.status_code, 200)
+        self.assertEqual(cross.json()["verdict"], "Resolved")
+
+        # 3. Curveball T3 scenario
+        cb = self.client.post(
+            "/api/control/curveball",
+            json={"fault_id": "fault_016_slow_query_missing_index"},
+        )
+        self.assertEqual(cb.status_code, 200)
+        self.assertEqual(cb.json()["verdict"], "Escalated")
 
 
 if __name__ == "__main__":
