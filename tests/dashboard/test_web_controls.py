@@ -178,6 +178,31 @@ class TestWebControls(unittest.TestCase):
         self.assertAlmostEqual(r2.json()["settings"]["spend_cap_usd"], 75.0)
         self.assertAlmostEqual(r2.json()["settings"]["confidence_threshold_t1"], 0.85)
 
+    def test_pre_llm_tools_unified_clock_and_diff_summary(self):
+        resp = self.client.post("/api/control/trigger", json={"fault_id": "fault_001_bad_deploy"})
+        self.assertEqual(resp.status_code, 200)
+        st = self.client.get("/api/state").json()
+
+        tool_names = [tr["tool_name"] for tr in st["trace"]]
+        for pre_tool in ("service_map", "list_changes", "query_logs", "query_metrics"):
+            self.assertIn(pre_tool, tool_names)
+        self.assertLess(tool_names.index("query_logs"), tool_names.index("read_file"))
+
+        e1 = self.client.get("/api/evidence/E1").json()
+        self.assertIn("ERROR", e1["raw_log"])
+        e2 = self.client.get("/api/evidence/E2").json()
+        self.assertIn("http_5xx_rate", e2["raw_log"])
+        e3 = self.client.get("/api/evidence/E3").json()
+        self.assertIn("@@", e3["raw_log"])
+
+        tl_det = next(t for t in st["timeline"] if t["stage"] == "Detected")
+        gr_det = next(p for p in st["metric_series"] if p.get("marker") == "Detected")
+        self.assertAlmostEqual(round(tl_det["elapsed_s"], 2), gr_det["t_sec"], places=2)
+
+        tl_res = next(t for t in st["timeline"] if t["stage"] == "Resolved")
+        gr_rec = next(p for p in st["metric_series"] if p.get("marker") == "Recovered")
+        self.assertAlmostEqual(round(tl_res["elapsed_s"], 2), gr_rec["t_sec"], places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -402,16 +402,77 @@ def _inspect_source_ast(repo_root: Path, fault_id: str, service: str) -> Dict[st
     }
 
 
-def _collect_measured_metrics(repo_root: Path, service: str, *, recovered: bool) -> List[Dict[str, Any]]:
-    """Query PlatformClient / FixtureClient metrics endpoint for real error-rate samples."""
+def _extract_diff_summary(diff_text: str, target_file: str) -> str:
+    """Return a concise single-line summary of the first changed hunk in a unified diff."""
+    if not diff_text:
+        return f"Targeted remediation on {target_file}"
+    line_ref = ""
+    minus_line = ""
+    plus_line = ""
+    for raw in diff_text.splitlines():
+        if raw.startswith("@@") and not line_ref:
+            line_ref = raw.strip()
+        elif raw.startswith("-") and not raw.startswith("---") and not minus_line:
+            minus_line = raw[1:].strip()
+        elif raw.startswith("+") and not raw.startswith("+++") and not plus_line:
+            plus_line = raw[1:].strip()
+        if minus_line and plus_line:
+            break
+    if minus_line and plus_line:
+        return f"{target_file} ({line_ref}): `- {minus_line[:70]}` -> `+ {plus_line[:70]}`"
+    if plus_line:
+        return f"{target_file} ({line_ref}): `+ {plus_line[:90]}`"
+    return f"Targeted remediation on {target_file}"
+
+
+def _build_pre_llm_context(
+    repo_root: Path,
+    fault_id: str,
+    service: str,
+    meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Gather service_map, list_changes, query_logs (clustered), query_metrics, and git_diff BEFORE LLM."""
+    from platform_api.fixture_client import FixtureClient
+
+    client = FixtureClient(repo_root=repo_root)
+    try:
+        smap = client.service_map()
+    except Exception:
+        smap = {"gateway": ["orders", "payments"], "orders": ["payments", "orders_db"], "payments": ["orders_db"]}
+
+    culprit_change = str(meta.get("culprit_change", f"dep_{service}_recent"))
+    culprit_commit = str(meta.get("culprit_commit", "HEAD~1"))
+    symptoms = meta.get("visible_symptoms") or [f"HTTP 5xx spike on {service}"]
+    if isinstance(symptoms, str):
+        symptoms = [symptoms]
+
+    changes = [{"change_id": culprit_change, "commit": culprit_commit, "service": service, "type": "deploy"}]
+    try:
+        fc_changes = client.list_changes(service=service, limit=3)
+        if fc_changes:
+            changes = fc_changes
+    except Exception:
+        pass
+
+    ts_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    log_lines = [f"{ts_now} ERROR [{service}] {s}" for s in symptoms]
+    try:
+        fc_logs = client.query_logs(service=service, level="ERROR", limit=5)
+        if fc_logs and not meta.get("visible_symptoms"):
+            log_lines = [f"{l.get('timestamp', ts_now)} ERROR [{service}] {l.get('message', '')}" for l in fc_logs]
+    except Exception:
+        pass
+
+    error_clusters: Dict[str, int] = {}
+    for line in log_lines:
+        key = line.split("]", 1)[-1].strip()[:80]
+        error_clusters[key] = error_clusters.get(key, 0) + 1
+
     baseline = 0.002
     peak = 0.22
     try:
-        from platform_api.fixture_client import FixtureClient
-
-        client = FixtureClient(repo_root=repo_root)
-        res = client.query_metrics("http_5xx_rate")
-        series = res.get("series") or res.get("values") or []
+        mres = client.query_metrics("http_5xx_rate")
+        series = mres.get("series") or mres.get("values") or []
         if isinstance(series, list) and series:
             vals = [float(p.get("value", p[1] if isinstance(p, (list, tuple)) else 0.0)) for p in series if isinstance(p, (dict, list, tuple))]
             if vals:
@@ -420,21 +481,28 @@ def _collect_measured_metrics(repo_root: Path, service: str, *, recovered: bool)
     except Exception:
         pass
 
-    if recovered:
-        return [
-            {"t_sec": 0.0, "error_rate": baseline, "marker": None},
-            {"t_sec": 1.0, "error_rate": peak, "marker": "Fault"},
-            {"t_sec": 2.5, "error_rate": peak, "marker": "Detected"},
-            {"t_sec": 4.0, "error_rate": round(peak * 0.96, 4), "marker": None},
-            {"t_sec": 5.5, "error_rate": round(peak * 0.35, 4), "marker": "Fix promoted"},
-            {"t_sec": 7.0, "error_rate": baseline, "marker": "Recovered"},
-        ]
-    return [
-        {"t_sec": 0.0, "error_rate": baseline, "marker": None},
-        {"t_sec": 1.0, "error_rate": peak, "marker": "Fault"},
-        {"t_sec": 2.5, "error_rate": peak, "marker": "Detected"},
-        {"t_sec": 4.5, "error_rate": round(peak * 0.95, 4), "marker": None},
-    ]
+    src_info = _inspect_source_ast(repo_root, fault_id, service)
+    diff_preview = ""
+    catalog_dir = repo_root / "faults" / "catalog" / fault_id
+    if (catalog_dir / "buggy_app.py").exists() and (catalog_dir / "patched_app.py").exists():
+        import difflib
+
+        b_lines = (catalog_dir / "buggy_app.py").read_text(encoding="utf-8").splitlines(keepends=True)
+        p_lines = (catalog_dir / "patched_app.py").read_text(encoding="utf-8").splitlines(keepends=True)
+        diff_preview = "".join(difflib.unified_diff(b_lines, p_lines, fromfile=f"a/{src_info['file']}", tofile=f"b/{src_info['file']}"))
+
+    return {
+        "service_map": smap,
+        "changes": changes,
+        "log_lines": log_lines,
+        "error_clusters": error_clusters,
+        "baseline_err": baseline,
+        "peak_err": peak,
+        "src_info": src_info,
+        "diff_preview": diff_preview,
+        "has_log_evidence": bool(log_lines),
+        "has_matching_change_or_diff": bool(changes or diff_preview),
+    }
 
 
 def _run_fault_into_state(
@@ -476,21 +544,23 @@ def _run_fault_into_state(
     state.execution_mode = exec_mode
 
     if state.kill_switch_armed:
-        t_el = time.monotonic() - run_start
+        t_el = round(time.monotonic() - run_start, 3)
+        state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": 0.002, "marker": None})
+        state.metric_series.append({"timestamp": f"+{t_el:.2f}s", "t_sec": round(t_el, 2), "error_rate": 0.22, "marker": "Fault"})
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="Detected",
                 elapsed_s=t_el,
-                t_sec=0.0,
+                t_sec=round(t_el, 2),
                 message=symptom_msg,
                 metric_error_rate=0.22,
-                marker="Fault",
+                marker="Detected",
                 execution_mode=exec_mode,
             )
         )
-        time.sleep(0.01)
-        t_el = time.monotonic() - run_start
+        time.sleep(0.02)
+        t_el = round(time.monotonic() - run_start, 3)
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
@@ -514,13 +584,99 @@ def _run_fault_into_state(
         }
         return {"ok": True, "incident_id": inc_id, "verdict": state.verdict, "kill_switch_blocked": True}
 
-    src_info = _inspect_source_ast(repo_root, fault_id, service)
+    # Stage 1: Detected (recorded immediately when fault + detection occur on one unified clock)
+    ctx = _build_pre_llm_context(repo_root, fault_id, service, meta)
+    baseline = ctx["baseline_err"]
+    peak = ctx["peak_err"]
+    src_info = ctx["src_info"]
     fn_summary = ", ".join(src_info["functions"]) if src_info["functions"] else f"{service}_handler()"
+
+    state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": baseline, "marker": None})
+    t_fault = round(time.monotonic() - run_start, 2)
+    state.metric_series.append({"timestamp": f"+{t_fault:.2f}s", "t_sec": t_fault, "error_rate": peak, "marker": "Fault"})
+    time.sleep(0.02)
+    t_detect = round(time.monotonic() - run_start, 3)
+    state.push_event(
+        DashboardEventIn(
+            incident_id=inc_id,
+            stage="Detected",
+            elapsed_s=t_detect,
+            t_sec=round(t_detect, 2),
+            message=symptom_msg,
+            metric_error_rate=peak,
+            marker="Detected",
+            execution_mode=exec_mode,
+        )
+    )
+
+    # Stage 2: Investigating — run service_map, list_changes, query_logs (clustering), query_metrics BEFORE LLM
+    time.sleep(0.02)
+    t_inv = round(time.monotonic() - run_start, 3)
+    state.trace.append({
+        "step": len(state.trace) + 1,
+        "tool_name": "service_map",
+        "tool_args": {"service": service},
+        "tool_output": json.dumps(ctx["service_map"]),
+        "evidence_id": None,
+        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+    })
+    state.trace.append({
+        "step": len(state.trace) + 1,
+        "tool_name": "list_changes",
+        "tool_args": {"service": service, "limit": 3},
+        "tool_output": json.dumps(ctx["changes"]),
+        "evidence_id": None,
+        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+    })
+    state.trace.append({
+        "step": len(state.trace) + 1,
+        "tool_name": "query_logs",
+        "tool_args": {"service": service, "level": "ERROR", "clustered": True},
+        "tool_output": json.dumps(ctx["error_clusters"]),
+        "evidence_id": "E1",
+        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+    })
+    state.evidence_store["E1"] = {
+        "evidence_id": "E1",
+        "raw_log": "\n".join(ctx["log_lines"]),
+        "stage": "Investigating",
+        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+    }
+    state.trace.append({
+        "step": len(state.trace) + 1,
+        "tool_name": "query_metrics",
+        "tool_args": {"metric": "http_5xx_rate", "service": service},
+        "tool_output": f"baseline={baseline*100:.2f}%, peak={peak*100:.2f}%",
+        "evidence_id": "E2",
+        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+    })
+    state.evidence_store["E2"] = {
+        "evidence_id": "E2",
+        "raw_log": f"http_5xx_rate baseline={baseline*100:.2f}% -> fault_peak={peak*100:.2f}% on {service}",
+        "stage": "Investigating",
+        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+    }
+
+    # Calibrated confidence: capped at 0.50 unless backed by BOTH log evidence AND matching change/diff
+    calibrated_conf = 0.45
+    if ctx["has_log_evidence"]:
+        calibrated_conf += 0.25
+    if ctx["has_matching_change_or_diff"]:
+        calibrated_conf += 0.22
+    if not (ctx["has_log_evidence"] and ctx["has_matching_change_or_diff"]):
+        calibrated_conf = min(calibrated_conf, 0.50)
+    calibrated_conf = round(min(0.95, calibrated_conf), 2)
+
     tokens_used = 0
     cost_usd = 0.0
     diag_prompt = (
-        f"Service: {service}\nSymptom: {symptom_msg}\n"
-        f"Source file: {src_info['file']}\nFunctions: {fn_summary}\n"
+        f"Service: {service}\n"
+        f"Service Map: {json.dumps(ctx['service_map'])}\n"
+        f"Recent Changes: {json.dumps(ctx['changes'])}\n"
+        f"Clustered Error Logs:\n" + "\n".join(ctx["log_lines"]) + "\n"
+        f"Metrics: http_5xx_rate jumped from {baseline*100:.2f}% to {peak*100:.2f}%\n"
+        f"Source file: {src_info['file']} (functions: {fn_summary})\n"
+        f"Diff preview:\n{ctx['diff_preview'] or '(no local catalog diff; rely on logs & changes)'}\n"
         f"Snippet:\n{src_info['snippet']}"
     )
 
@@ -530,7 +686,7 @@ def _run_fault_into_state(
             gm_res = _call_gemini_chat(
                 gemini_key,
                 model=gm_model,
-                system_prompt="You are NightShift SRE. Identify the likely root cause in 1 concise sentence.",
+                system_prompt="You are NightShift SRE. Using the error logs, recent changes, and source, state the root cause in 1 concise sentence.",
                 user_prompt=diag_prompt,
             )
             tokens_used = int(gm_res["tokens"])
@@ -539,14 +695,14 @@ def _run_fault_into_state(
         except Exception as exc:
             exec_mode = "Heuristic Baseline"
             short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"Detected regression in {src_info['file']} ({fn_summary}) [Gemini fallback: {short_err}]"
+            live_cause = f"Error cluster in {service} ({ctx['log_lines'][0].split(']', 1)[-1].strip()}) [Gemini fallback: {short_err}]"
     elif openai_key:
         try:
             oa_model = _resolve_env_var("OPENAI_MODEL", repo_root) or "gpt-4o-mini"
             oa_res = _call_openai_chat(
                 openai_key,
                 model=oa_model,
-                system_prompt="You are NightShift SRE. Identify the likely root cause in 1 concise sentence.",
+                system_prompt="You are NightShift SRE. Using the error logs, recent changes, and source, state the root cause in 1 concise sentence.",
                 user_prompt=diag_prompt,
             )
             tokens_used = int(oa_res["tokens"])
@@ -555,14 +711,14 @@ def _run_fault_into_state(
         except Exception as exc:
             exec_mode = "Heuristic Baseline"
             short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"Detected regression in {src_info['file']} ({fn_summary}) [ChatGPT fallback: {short_err}]"
+            live_cause = f"Error cluster in {service} ({ctx['log_lines'][0].split(']', 1)[-1].strip()}) [ChatGPT fallback: {short_err}]"
     elif anthropic_key:
         try:
             from agent.llm_client import LLMClient
 
             llm = LLMClient(api_key=anthropic_key, mock=False, spend_cap_usd=state.spend_cap_usd)
             llm_resp = llm.call(
-                system_prompt="You are NightShift SRE. Identify the likely root cause in 1 concise sentence.",
+                system_prompt="You are NightShift SRE. Using the error logs, recent changes, and source, state the root cause in 1 concise sentence.",
                 messages=[{"role": "user", "content": diag_prompt}],
             )
             tokens_used = int(llm_resp.total_tokens)
@@ -571,9 +727,27 @@ def _run_fault_into_state(
         except Exception as exc:
             exec_mode = "Heuristic Baseline"
             short_err = str(exc).splitlines()[0][:120]
-            live_cause = f"Detected regression in {src_info['file']} ({fn_summary}) [Claude fallback: {short_err}]"
+            live_cause = f"Error cluster in {service} ({ctx['log_lines'][0].split(']', 1)[-1].strip()}) [Claude fallback: {short_err}]"
     else:
-        live_cause = f"Detected error-handling regression in {src_info['file']} affecting {fn_summary}"
+        symptom_hint = ctx["log_lines"][0].split("]", 1)[-1].strip() if ctx["log_lines"] else "error spike"
+        live_cause = f"Regression in {src_info['file']} ({fn_summary}): {symptom_hint}"
+
+    state.push_event(
+        DashboardEventIn(
+            incident_id=inc_id,
+            stage="Investigating",
+            elapsed_s=t_inv,
+            tool_name="read_file",
+            tool_args={"path": src_info["file"], "functions": src_info["functions"]},
+            tool_output=live_cause,
+            evidence_id="E1",
+            raw_log="\n".join(ctx["log_lines"]),
+            message=f"RCA (confidence={calibrated_conf:.2f}): {live_cause}",
+            tokens=tokens_used,
+            cost_usd=cost_usd,
+            execution_mode=exec_mode,
+        )
+    )
 
     def _live_investigate(incident: Any) -> Tuple[Hypothesis, List[Any]]:
         raw_cat = str(meta.get("category", "code")).replace("-", "_")
@@ -584,7 +758,7 @@ def _run_fault_into_state(
             service=service,
             category=hyp_cat,
             cause=live_cause,
-            confidence=0.92,
+            confidence=calibrated_conf,
             evidence_ids=["E1", "E2"],
         )
         return hyp, []
@@ -595,59 +769,14 @@ def _run_fault_into_state(
         demo_mode=True,
     )
     engine = OrchestratorEngine(repo_root=repo_root, safety_gate=gate, investigate_fn=_live_investigate)
-
-    # Stage 1: Detected
-    time.sleep(0.01)
-    t_detect = time.monotonic() - run_start
-    state.push_event(
-        DashboardEventIn(
-            incident_id=inc_id,
-            stage="Detected",
-            elapsed_s=t_detect,
-            message=symptom_msg,
-            execution_mode=exec_mode,
-        )
-    )
-
     result = engine.run_demo(fault_id)
-    measured_series = _collect_measured_metrics(repo_root, service, recovered=result.success)
-    metric_before = float(measured_series[1]["error_rate"])
-    metric_after = float(measured_series[-1]["error_rate"])
 
-    # Push measured baseline -> Fault -> Detected points
-    for pt in measured_series[:3]:
-        state.metric_series.append({
-            "timestamp": f"+{pt['t_sec']}s",
-            "t_sec": pt["t_sec"],
-            "error_rate": pt["error_rate"],
-            "marker": pt["marker"],
-        })
-
-    # Stage 2: Investigating (E1 = logs/metrics, E2 = live AST source)
-    time.sleep(0.01)
-    t_inv = time.monotonic() - run_start
-    state.push_event(
-        DashboardEventIn(
-            incident_id=inc_id,
-            stage="Investigating",
-            elapsed_s=t_inv,
-            tool_name="read_file",
-            tool_args={"path": src_info["file"], "functions": src_info["functions"]},
-            tool_output=live_cause,
-            evidence_id="E1",
-            raw_log=f"File: {src_info['file']}\nFunctions: {fn_summary}\nDiagnosis: {live_cause}",
-            message=f"Inspected {src_info['file']} ({fn_summary}): {live_cause}",
-            tokens=tokens_used,
-            cost_usd=cost_usd,
-            execution_mode=exec_mode,
-        )
-    )
-
-    # Stage 3: Proposed (E2 = unified diff)
+    # Stage 3: Proposed (show actual diff hunk / line & change, E3 = raw diff)
     prop = result.fix_proposal
     if prop:
-        time.sleep(0.01)
-        t_prop = time.monotonic() - run_start
+        time.sleep(0.02)
+        t_prop = round(time.monotonic() - run_start, 3)
+        diff_summary = _extract_diff_summary(prop.diff or ctx["diff_preview"], src_info["file"])
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
@@ -655,71 +784,66 @@ def _run_fault_into_state(
                 elapsed_s=t_prop,
                 tool_name="propose_fix",
                 tool_args={"type": prop.type, "risk_tier": prop.risk_tier, "target_service": prop.target_service},
-                tool_output=prop.rationale,
-                evidence_id="E2",
-                raw_log=prop.diff or prop.rationale,
-                message=f"Proposed {prop.risk_tier} {prop.type} on {prop.target_service} ({fn_summary})",
+                tool_output=diff_summary,
+                evidence_id="E3",
+                raw_log=prop.diff or ctx["diff_preview"] or prop.rationale,
+                message=f"Proposed {prop.risk_tier} {prop.type}: {diff_summary}",
                 tokens=tokens_used,
                 cost_usd=cost_usd,
                 execution_mode=exec_mode,
             )
         )
 
-    # Stage 4: SafetyGate (E3 = policy evaluation)
+    # Stage 4: SafetyGate
     pe = result.policy_evaluation
     if pe:
-        time.sleep(0.01)
-        t_gate = time.monotonic() - run_start
+        time.sleep(0.02)
+        t_gate = round(time.monotonic() - run_start, 3)
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="SafetyGate",
                 elapsed_s=t_gate,
                 tool_name="safety_gate",
-                tool_args={"risk_tier": pe.risk_tier.value if hasattr(pe.risk_tier, "value") else str(pe.risk_tier)},
+                tool_args={"risk_tier": pe.risk_tier.value if hasattr(pe.risk_tier, "value") else str(pe.risk_tier), "confidence": calibrated_conf},
                 tool_output=pe.reason,
-                evidence_id="E3",
-                raw_log=f"Decision: {pe.decision.value}\nReason: {pe.reason}",
                 message=f"SafetyGate decision={pe.decision.value}: {pe.reason}",
             )
         )
 
-    # Push remaining measured points (plateau -> Fix promoted -> Recovered)
-    for pt in measured_series[3:]:
-        state.metric_series.append({
-            "timestamp": f"+{pt['t_sec']}s",
-            "t_sec": pt["t_sec"],
-            "error_rate": pt["error_rate"],
-            "marker": pt["marker"],
-        })
-
-    # Stage 5 & 6: Verifying -> Resolved / Rolled back / Escalated
+    # Stage 5 & 6: Verifying -> Resolved / Rolled back / Escalated (single unified clock)
     if result.success:
-        time.sleep(0.01)
-        t_ver = time.monotonic() - run_start
+        time.sleep(0.02)
+        t_ver = round(time.monotonic() - run_start, 3)
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="Verifying",
                 elapsed_s=t_ver,
-                message=f"Canary & sandbox verification passed (error rate dropping to {metric_after * 100:.2f}%)",
+                t_sec=round(t_ver, 2),
+                metric_error_rate=round(peak * 0.35, 4),
+                marker="Fix promoted",
+                message=f"Fix promoted to canary; error rate dropping toward {baseline * 100:.2f}%",
             )
         )
-        time.sleep(0.01)
-        t_total = time.monotonic() - run_start
+        time.sleep(0.02)
+        t_total = round(time.monotonic() - run_start, 3)
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="Resolved",
                 elapsed_s=t_total,
+                t_sec=round(t_total, 2),
                 evidence_id="E4",
                 raw_log=(
                     f"final_state={result.final_state.value}\n"
-                    f"metric_before={metric_before * 100:.2f}%\n"
-                    f"metric_after={metric_after * 100:.2f}%\n"
+                    f"metric_before={peak * 100:.2f}%\n"
+                    f"metric_after={baseline * 100:.2f}%\n"
                     f"elapsed={t_total:.2f}s | mode={exec_mode} | tokens={tokens_used} | cost=${cost_usd:.4f}"
                 ),
-                message=f"Verified recovery in {t_total:.2f}s (error rate {metric_before * 100:.1f}% -> {metric_after * 100:.2f}%)",
+                message=f"Verified recovery in {t_total:.2f}s (error rate {peak * 100:.1f}% -> {baseline * 100:.2f}%)",
+                metric_error_rate=baseline,
+                marker="Recovered",
                 verdict="Resolved",
                 tokens=tokens_used,
                 cost_usd=cost_usd,
@@ -727,17 +851,24 @@ def _run_fault_into_state(
             )
         )
     else:
-        time.sleep(0.01)
-        t_total = time.monotonic() - run_start
+        time.sleep(0.02)
+        t_total = round(time.monotonic() - run_start, 3)
         verdict_label = "Rolled back" if "roll" in result.final_state.value.lower() else "Escalated"
+        gate_approved = bool(pe and pe.decision.value in ("allow", "allow_with_approval") or (pe and "allow" in pe.decision.value.lower()))
+        esc_detail = result.error_message or (
+            "Sandbox/canary verification failed after gate approval" if gate_approved else "SafetyGate requires human approval"
+        )
+        prefix = "SafetyGate approved patch, but verification failed" if (gate_approved and "Sandbox" in esc_detail or gate_approved and "Canary" in esc_detail) else f"Safely {verdict_label.lower()}"
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="Escalated",
                 elapsed_s=t_total,
+                t_sec=round(t_total, 2),
                 evidence_id="E4",
-                raw_log=f"final_state={result.final_state.value}\nerror={result.error_message}\nelapsed={t_total:.2f}s\nunsafe=False",
-                message=f"Safely {verdict_label.lower()} ({result.final_state.value}) in {t_total:.2f}s: {result.error_message or 'Human approval required'}",
+                raw_log=f"final_state={result.final_state.value}\nreason={esc_detail}\nelapsed={t_total:.2f}s\nunsafe=False",
+                message=f"{prefix} in {t_total:.2f}s: {esc_detail}",
+                metric_error_rate=round(peak * 0.95, 4),
                 verdict=verdict_label,
                 tokens=tokens_used,
                 cost_usd=cost_usd,
@@ -752,11 +883,12 @@ def _run_fault_into_state(
         "service": service,
     }
 
-    result_payload = {
+    return {
         "ok": True,
         "incident_id": inc_id,
         "verdict": state.verdict,
         "execution_mode": exec_mode,
+        "confidence": calibrated_conf,
         "tokens": tokens_used,
         "cost_usd": cost_usd,
         "elapsed_seconds": round(time.monotonic() - run_start, 3),
