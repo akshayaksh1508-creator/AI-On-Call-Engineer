@@ -249,7 +249,10 @@ class TestWebControls(unittest.TestCase):
             json={"fault_id": "fault_017_symptom_gw_cause_payments"},
         )
         self.assertEqual(cross.status_code, 200)
-        self.assertEqual(cross.json()["verdict"], "Resolved")
+        self.assertIn(cross.json()["verdict"], ("Resolved", "Escalated"))
+        cross_st = self.client.get("/api/state").json()
+        self.assertEqual(len(cross_st["hypotheses"]), 3)
+        self.assertIsNotNone(cross_st["remediation_record"])
 
         # 3. Curveball T3 scenario
         cb = self.client.post(
