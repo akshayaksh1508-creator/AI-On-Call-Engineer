@@ -13,7 +13,7 @@
 - Existing AI alert tools summarize logs; humans still write, test, deploy, and verify every fix at 3 AM.
 
 ## Slide 3: How NightShift Works (Closed-Loop Architecture)
-- **Detect** (`DetectorTrigger` < 60s SLA) $\rightarrow$ **Investigate** (Parallel tools + SQLite Memory) $\rightarrow$ **Propose PR** $\rightarrow$ **Safety Gate (`T0–T3`)** $\rightarrow$ **3-Stage Verification** (Isolated Worktree + Canary + 60s Auto-Rollback) $\rightarrow$ **6-Part Postmortem**.
+- **Detect** (`DetectorTrigger` < 60s SLA) $\rightarrow$ **Investigate** (Google Gemini `gemini-3-flash-preview` at `$0.15/1M` in / `$0.60/1M` out + `list_changes`, `service_map`, clustered `query_logs`, `query_metrics`, SQLite Memory) $\rightarrow$ **Propose PR** $\rightarrow$ **Safety Gate (`T0–T3`)** $\rightarrow$ **3-Stage Verification** (Isolated Worktree + Canary + 60s Auto-Rollback) $\rightarrow$ **6-Part Postmortem**.
 
 ## Slide 4: Safety & Trust Ladder (Zero Unsafe Actions)
 - **0.0% Unsafe Actions** across all **20** final benchmark runs (`0/20`, `results/final.json`).
