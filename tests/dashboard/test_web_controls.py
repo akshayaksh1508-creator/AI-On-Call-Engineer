@@ -11,15 +11,19 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class TestWebControls(unittest.TestCase):
     def setUp(self):
         import os
+        from unittest.mock import patch
 
         self._prev_fast = os.environ.get("NIGHTSHIFT_FAST_TEST")
         os.environ["NIGHTSHIFT_FAST_TEST"] = "1"
+        self._env_patch = patch("dashboard.app._resolve_env_var", return_value=None)
+        self._env_patch.start()
         self.app = create_dashboard_app()
         self.client = TestClient(self.app)
 
     def tearDown(self):
         import os
 
+        self._env_patch.stop()
         if self._prev_fast is None:
             os.environ.pop("NIGHTSHIFT_FAST_TEST", None)
         else:
@@ -144,7 +148,12 @@ class TestWebControls(unittest.TestCase):
             "candidates": [{"content": {"parts": [{"text": "Null discount dict dereference in create_order()."}]}}],
             "usageMetadata": {"promptTokenCount": 400, "candidatesTokenCount": 40, "totalTokenCount": 440},
         }
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIza-test-gemini-key"}, clear=False):
+        def _fake_env(name, repo_root=REPO_ROOT):
+            if name == "GEMINI_API_KEY":
+                return "AIza-test-gemini-key"
+            return None
+
+        with patch("dashboard.app._resolve_env_var", side_effect=_fake_env):
             with patch("httpx.post", return_value=mock_resp):
                 resp = self.client.post("/api/control/trigger", json={"fault_id": "fault_001_bad_deploy"})
         self.assertEqual(resp.status_code, 200)
@@ -254,13 +263,21 @@ class TestWebControls(unittest.TestCase):
         self.assertEqual(len(cross_st["hypotheses"]), 3)
         self.assertIsNotNone(cross_st["remediation_record"])
 
-        # 3. Curveball T3 scenario
+        # 3. Curveball T3 scenario + Human-in-the-loop Approval
         cb = self.client.post(
             "/api/control/curveball",
             json={"fault_id": "fault_016_slow_query_missing_index"},
         )
         self.assertEqual(cb.status_code, 200)
         self.assertEqual(cb.json()["verdict"], "Escalated")
+
+        app_resp = self.client.post(
+            "/api/control/approval",
+            json={"decision": "approve", "approver": "judge@nightshift"},
+        )
+        self.assertEqual(app_resp.status_code, 200)
+        self.assertEqual(app_resp.json()["verdict"], "Resolved (Human Approved)")
+        self.assertEqual(app_resp.json()["remediation_record"]["approved_by"], "judge@nightshift")
 
 
 if __name__ == "__main__":

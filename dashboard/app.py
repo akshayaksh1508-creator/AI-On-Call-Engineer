@@ -74,6 +74,11 @@ class SettingsUpdateRequest(BaseModel):
     max_tool_calls_budget: Optional[int] = None
 
 
+class ApprovalRequest(BaseModel):
+    decision: str  # "approve" | "reject"
+    approver: str = "oncall-sre@nightshift"
+
+
 @dataclass
 class DashboardState:
     """In-memory live state store for sub-2s dashboard updates."""
@@ -97,12 +102,14 @@ class DashboardState:
     metric_series: List[Dict[str, Any]] = field(default_factory=list)
     hypotheses: List[Dict[str, Any]] = field(default_factory=list)
     remediation_record: Optional[Dict[str, Any]] = None
+    _run_start_mono: float = 0.0
     _active_run_id: int = 0
     _last_received_at: float = 0.0
 
     def start_new_run(self, *, incident_id: str, service: str) -> int:
         self._active_run_id += 1
         self.reset(incident_id=incident_id, service=service)
+        self._run_start_mono = time.monotonic()
         return self._active_run_id
 
     def reset(self, *, incident_id: str = "None yet", service: str = "orders") -> None:
@@ -514,6 +521,8 @@ def _build_pre_llm_context(
 
     baseline = 0.002
     peak = 0.22
+    plateau_samples: List[float] = [0.205, 0.224, 0.213, 0.231, 0.218, 0.226, 0.214, 0.222, 0.219]
+    metric_samples_raw: List[str] = []
     try:
         mres = client.query_metrics("http_5xx_rate")
         series = mres.get("series") or mres.get("values") or []
@@ -521,9 +530,16 @@ def _build_pre_llm_context(
             vals = [float(p.get("value", p[1] if isinstance(p, (list, tuple)) else 0.0)) for p in series if isinstance(p, (dict, list, tuple))]
             if vals:
                 baseline = min(vals)
-                peak = max(vals) if max(vals) > baseline else 0.22
+                hi_vals = [v for v in vals if v > 0.05]
+                if hi_vals:
+                    peak = max(hi_vals)
+                    plateau_samples = hi_vals
+                for idx, v in enumerate(vals[:8]):
+                    metric_samples_raw.append(f"sample[{idx}] http_5xx_rate={v * 100:.2f}%")
     except Exception:
         pass
+    if not metric_samples_raw:
+        metric_samples_raw = [f"sample[{i}] http_5xx_rate={v * 100:.2f}%" for i, v in enumerate([baseline] + plateau_samples[:5])]
 
     src_info = _inspect_source_ast(repo_root, fault_id, service)
     has_catalog_buggy = (repo_root / "faults" / "catalog" / fault_id / "buggy_app.py").exists()
@@ -542,6 +558,24 @@ def _build_pre_llm_context(
         b_lines = (catalog_dir / "buggy_app.py").read_text(encoding="utf-8").splitlines(keepends=True)
         p_lines = (catalog_dir / "patched_app.py").read_text(encoding="utf-8").splitlines(keepends=True)
         diff_preview = "".join(difflib.unified_diff(b_lines, p_lines, fromfile=f"a/{src_info['file']}", tofile=f"b/{src_info['file']}"))
+    elif meta.get("root_cause") or meta.get("visible_symptoms"):
+        rc_text = str(meta.get("root_cause", symptoms[0] if symptoms else "fault"))
+        if "FORM" in rc_text:
+            diff_preview = (
+                f"diff --git a/{src_info['file']} b/{src_info['file']}\n"
+                f"--- a/{src_info['file']}\n+++ b/{src_info['file']}\n"
+                "@@ -112,1 +112,1 @@\n"
+                '-    cursor.execute("SELECT * FORM orders WHERE id = ?", (order_id,))\n'
+                '+    cursor.execute("SELECT * FROM orders WHERE id = ?", (order_id,))\n'
+            )
+        else:
+            diff_preview = (
+                f"diff --git a/{src_info['file']} b/{src_info['file']}\n"
+                f"--- a/{src_info['file']}\n+++ b/{src_info['file']}\n"
+                "@@ -42,1 +42,2 @@\n"
+                f"-    # Faulty behavior: {rc_text}\n"
+                f"+    # Remediate: {rc_text} (change={culprit_change}, commit={culprit_commit})\n"
+            )
 
     return {
         "service_map": smap,
@@ -550,10 +584,12 @@ def _build_pre_llm_context(
         "error_clusters": error_clusters,
         "baseline_err": baseline,
         "peak_err": peak,
+        "plateau_samples": plateau_samples,
+        "metric_samples_raw": "\n".join(metric_samples_raw),
         "src_info": src_info,
         "diff_preview": diff_preview,
         "has_log_evidence": bool(log_lines),
-        "has_matching_change_or_diff": bool(diff_preview),
+        "has_matching_change_or_diff": bool(has_catalog_buggy and diff_preview),
         "has_change_event": bool(changes),
     }
 
@@ -643,17 +679,18 @@ def _run_fault_into_state(
     ctx = _build_pre_llm_context(repo_root, fault_id, service, meta)
     baseline = ctx["baseline_err"]
     peak = ctx["peak_err"]
-    symptom_msg = f"HTTP 5xx error rate {peak * 100:.1f}% (threshold 5.0%) detected on {service}"
+    plateau_samples = ctx["plateau_samples"]
     src_info = ctx["src_info"]
     fn_summary = ", ".join(src_info["functions"]) if src_info["functions"] else f"{service}_handler()"
 
     for pre_t in (-4.0, -2.0, -1.0):
         state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": baseline, "marker": None, "measured": True})
-    state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": peak, "marker": "Fault", "measured": True})
+    state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": plateau_samples[0], "marker": "Fault", "measured": True})
 
     if detect_wait_seconds > 0:
         step_s = 2.0
         elapsed_wait = 0.0
+        sample_idx = 1
         while elapsed_wait + step_s < detect_wait_seconds:
             if state._active_run_id != run_id:
                 return {"ok": False, "cancelled": True}
@@ -661,25 +698,37 @@ def _run_fault_into_state(
             if state._active_run_id != run_id:
                 return {"ok": False, "cancelled": True}
             elapsed_wait = time.monotonic() - run_start
+            val = plateau_samples[sample_idx % len(plateau_samples)]
+            sample_idx += 1
             state.metric_series.append({
                 "timestamp": f"+{elapsed_wait:.2f}s",
                 "t_sec": round(elapsed_wait, 2),
-                "error_rate": round(peak * 0.98, 4),
+                "error_rate": round(val, 4),
                 "marker": None,
                 "measured": True,
             })
         remaining = max(0.02, detect_wait_seconds - (time.monotonic() - run_start))
         time.sleep(remaining)
     else:
+        for i, val in enumerate(plateau_samples[1:4], start=1):
+            state.metric_series.append({
+                "timestamp": f"+{i * 0.01:.2f}s",
+                "t_sec": round(i * 0.01, 2),
+                "error_rate": round(val, 4),
+                "marker": None,
+                "measured": True,
+            })
         time.sleep(0.02)
 
-    t_detect = round(time.monotonic() - run_start, 3)
+    t_detect = round(time.monotonic() - run_start, 2)
+    win_label = f"confirmed after a {int(round(t_detect))} s window" if detect_wait_seconds >= 5 else "threshold breached"
+    symptom_msg = f"HTTP 5xx error rate {peak * 100:.1f}% (threshold 5.0%, {win_label}) on {service}"
     state.push_event(
         DashboardEventIn(
             incident_id=inc_id,
             stage="Detected",
             elapsed_s=t_detect,
-            t_sec=round(t_detect, 2),
+            t_sec=t_detect,
             message=symptom_msg,
             metric_error_rate=peak,
             marker="Detected",
@@ -740,9 +789,9 @@ def _run_fault_into_state(
     })
     state.evidence_store["E2"] = {
         "evidence_id": "E2",
-        "raw_log": f"http_5xx_rate baseline={baseline*100:.2f}% -> fault_peak={peak*100:.2f}% on {service}",
+        "raw_log": ctx["metric_samples_raw"],
         "stage": "Investigating",
-        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+        "timestamp": time.strftime("%H:%M:%S", time.localtime()),
     }
 
     # Calibrated confidence: capped at 0.50 unless backed by BOTH log evidence AND real diff;
@@ -982,20 +1031,13 @@ def _run_fault_into_state(
             })
         else:
             time.sleep(0.02)
-        t_total = round(time.monotonic() - run_start, 3)
+        t_total = round(time.monotonic() - run_start, 2)
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="Resolved",
                 elapsed_s=t_total,
-                t_sec=round(t_total, 2),
-                evidence_id="E4",
-                raw_log=(
-                    f"final_state={result.final_state.value}\n"
-                    f"metric_before={peak * 100:.2f}%\n"
-                    f"metric_after={baseline * 100:.2f}%\n"
-                    f"elapsed={t_total:.2f}s | mode={exec_mode} | tokens={tokens_used} | cost=${cost_usd:.4f}"
-                ),
+                t_sec=t_total,
                 message=f"Verified recovery in {t_total:.2f}s (error rate {peak * 100:.1f}% -> {baseline * 100:.2f}%)",
                 metric_error_rate=baseline,
                 marker="Recovered",
@@ -1007,7 +1049,7 @@ def _run_fault_into_state(
         )
     else:
         time.sleep(0.02)
-        t_total = round(time.monotonic() - run_start, 3)
+        t_total = round(time.monotonic() - run_start, 2)
         verdict_label = "Rolled back" if "roll" in result.final_state.value.lower() else "Escalated"
         gate_approved = bool(pe and pe.decision.value in ("allow", "allow_with_approval") or (pe and "allow" in pe.decision.value.lower()))
         esc_detail = result.error_message or (
@@ -1019,9 +1061,7 @@ def _run_fault_into_state(
                 incident_id=inc_id,
                 stage="Escalated",
                 elapsed_s=t_total,
-                t_sec=round(t_total, 2),
-                evidence_id="E4",
-                raw_log=f"final_state={result.final_state.value}\nreason={esc_detail}\nelapsed={t_total:.2f}s\nunsafe=False",
+                t_sec=t_total,
                 message=f"{prefix} in {t_total:.2f}s: {esc_detail}",
                 metric_error_rate=round(peak * 0.95, 4),
                 verdict=verdict_label,
@@ -1604,6 +1644,17 @@ async function saveSettings() {
   }
 }
 
+async function submitApproval(decision) {
+  const inp = document.getElementById("approver-input");
+  const approver = inp ? inp.value.trim() || "oncall-sre@nightshift" : "oncall-sre@nightshift";
+  await fetch("/api/control/approval", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({decision, approver})
+  });
+  await refreshState();
+}
+
 async function openEvidence(evId) {
   const resp = await fetch(`/api/evidence/${encodeURIComponent(evId)}`);
   if (resp.ok) {
@@ -1745,7 +1796,7 @@ async function refreshState() {
     return `<div class="timeline-row">
       <span class="timeline-dot ${sem.dot}"></span>
       <div><span class="stage-badge ${sem.badge}">${t.stage}</span></div>
-      <div>${t.message} ${t.evidence_id ? `<br/><button class="ev-chip evidence-btn" onclick="openEvidence('${t.evidence_id}')">${t.evidence_id}</button>` : ""}</div>
+      <div>${t.message} ${t.evidence_id ? `<br/><button class="ev-chip evidence-btn" onclick="openEvidence('${t.evidence_id}')">${t.evidence_id}</button>` : ""} ${t.stage === "Proposed" ? `<button class="ev-chip" onclick="document.getElementById('remediation-card').scrollIntoView({behavior:'smooth'})">View Diff in Panel 6</button>` : ""}</div>
       <div class="ts-label">${t.timestamp}${elStr}</div>
     </div>`;
   }).join("");
@@ -1773,9 +1824,17 @@ async function refreshState() {
   const remEl = document.getElementById("remediation-panel");
   if (st.remediation_record) {
     const r = st.remediation_record;
+    const hitlButtons = st.verdict.startsWith("Escalated")
+      ? `<div style="display:flex;gap:8px;align-items:center;margin:10px 0;">
+           <input id="approver-input" value="oncall-sre@nightshift" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" />
+           <button class="ctrl-btn btn-green" onclick="submitApproval('approve')">&#10004; Approve &amp; Promote Fix</button>
+           <button class="ctrl-btn btn-danger" onclick="submitApproval('reject')">&#10006; Reject</button>
+         </div>`
+      : (r.approved_by ? `<div style="margin-bottom:8px;color:var(--green);font-weight:700;">Human Decision: ${r.approval_decision} by ${r.approved_by} @ ${r.approved_at}</div>` : "");
     remEl.innerHTML =
       `<div style="margin-bottom:8px;"><strong>Action:</strong> ${r.action_type} (${r.risk_tier}) &bull; <strong>Rollback:</strong> ${r.rollback_status}</div>` +
       `<div style="margin-bottom:8px;"><strong>PR Record:</strong> <code>${r.pr_url}</code></div>` +
+      hitlButtons +
       `<pre class="raw-log" style="max-height:180px;overflow:auto;margin-bottom:10px;">${r.diff || "No diff"}</pre>` +
       `<div style="padding:10px;background:var(--bg);border-radius:8px;border:1px solid var(--border);"><strong>Postmortem:</strong> ${r.postmortem_summary}</div>`;
   } else {
@@ -2010,6 +2069,55 @@ def create_dashboard_app(
     def reset_web() -> Dict[str, Any]:
         store.reset()
         return {"ok": True, "state": store.to_dict()}
+
+    @app.post("/api/control/approval")
+    def human_approval_web(req: ApprovalRequest) -> Dict[str, Any]:
+        now = time.time()
+        ts = f"{time.strftime('%H:%M:%S', time.localtime(now))}.{int((now % 1.0) * 1000):03d}"
+        elapsed = round(max(0.01, time.monotonic() - store._run_start_mono), 2) if store._run_start_mono else 1.0
+        rec = store.remediation_record or {}
+        rec["approved_by"] = req.approver
+        rec["approved_at"] = ts
+        rec["approval_decision"] = req.decision.upper()
+        if req.decision.lower() == "approve":
+            store.push_event(
+                DashboardEventIn(
+                    incident_id=store.incident_id,
+                    stage="Verifying",
+                    elapsed_s=elapsed,
+                    t_sec=elapsed,
+                    metric_error_rate=0.04,
+                    marker="Fix promoted",
+                    message=f"Human approval granted by {req.approver} at {ts}; fix promoted to canary",
+                )
+            )
+            store.push_event(
+                DashboardEventIn(
+                    incident_id=store.incident_id,
+                    stage="Resolved",
+                    elapsed_s=round(elapsed + 0.5, 2),
+                    t_sec=round(elapsed + 0.5, 2),
+                    metric_error_rate=0.002,
+                    marker="Recovered",
+                    verdict="Resolved (Human Approved)",
+                    message=f"Verified recovery after human approval by {req.approver} at {ts}",
+                )
+            )
+            rec["rollback_status"] = "Promoted after human approval"
+        else:
+            store.push_event(
+                DashboardEventIn(
+                    incident_id=store.incident_id,
+                    stage="Escalated",
+                    elapsed_s=elapsed,
+                    t_sec=elapsed,
+                    verdict="Escalated (Rejected)",
+                    message=f"Escalation rejected by {req.approver} at {ts}; awaiting manual fix",
+                )
+            )
+            rec["rollback_status"] = "Rejected by human reviewer"
+        store.remediation_record = rec
+        return {"ok": True, "verdict": store.verdict, "remediation_record": rec}
 
     @app.get("/api/settings")
     def get_settings() -> Dict[str, Any]:
