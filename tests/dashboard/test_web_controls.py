@@ -3,7 +3,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from dashboard.app import _build_pre_llm_context, _normalize_rca_terminology, create_dashboard_app
+from dashboard.app import (
+    _build_pre_llm_context,
+    _get_traffic_config,
+    _live_metric_samples,
+    _normalize_rca_terminology,
+    create_dashboard_app,
+)
 from verifier.recovery import ProductionRecoveryChecker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +53,47 @@ class TestWebControls(unittest.TestCase):
             os.environ.pop("NIGHTSHIFT_DEMO_MODE", None)
         else:
             os.environ["NIGHTSHIFT_DEMO_MODE"] = self._prev_demo
+
+    def test_seeded_and_live_traffic_config_and_samples(self):
+        import os
+
+        previous_mode = os.environ.get("NIGHTSHIFT_TRAFFIC_MODE")
+        previous_seed = os.environ.get("NIGHTSHIFT_SEED")
+        try:
+            os.environ.pop("NIGHTSHIFT_TRAFFIC_MODE", None)
+            os.environ.pop("NIGHTSHIFT_SEED", None)
+            self.assertEqual(_get_traffic_config(), ("seeded", None))
+
+            os.environ["NIGHTSHIFT_TRAFFIC_MODE"] = "live"
+            os.environ["NIGHTSHIFT_SEED"] = "12345"
+            self.assertEqual(_get_traffic_config(), ("live", 12345))
+            first = _live_metric_samples(12345)
+            second = _live_metric_samples(12345)
+            different = _live_metric_samples(12346)
+            self.assertEqual(first, second)
+            self.assertNotEqual(first, different)
+
+            response = self.client.post(
+                "/api/control/trigger",
+                json={"fault_id": "fault_001_bad_deploy"},
+            )
+            self.assertEqual(response.status_code, 200)
+            live_state = self.client.get("/api/state").json()
+            self.assertEqual(live_state["traffic_mode"], "live")
+            self.assertEqual(live_state["traffic_seed"], 12345)
+
+            html = self.client.get("/").text
+            self.assertIn("Seeded scenario (deterministic)", html)
+            self.assertIn("Live traffic", html)
+        finally:
+            if previous_mode is None:
+                os.environ.pop("NIGHTSHIFT_TRAFFIC_MODE", None)
+            else:
+                os.environ["NIGHTSHIFT_TRAFFIC_MODE"] = previous_mode
+            if previous_seed is None:
+                os.environ.pop("NIGHTSHIFT_SEED", None)
+            else:
+                os.environ["NIGHTSHIFT_SEED"] = previous_seed
 
     def test_initial_state_neutral_and_no_time_tabs(self):
         st = self.client.get("/api/state").json()

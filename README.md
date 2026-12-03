@@ -96,6 +96,34 @@ while that window is in progress. This is demo timing, not a slow detector: the 
 `IncidentDetector` independently uses its configured sustained-anomaly window (30
 seconds by default). Fast test mode skips the dashboard demo wait.
 
+## Seeded vs live scenarios
+
+Scenario 01 and the default dashboard data are seeded and deterministic. The
+Scenario 01 fixture metrics come from `faults/fixtures/fault_001_bad_deploy/metrics.json`
+when the fixture client loads them, and the dashboard replay is intentionally
+unchanged for offline tests.
+
+Set the traffic source explicitly with placeholder-only examples:
+
+```bash
+export NIGHTSHIFT_TRAFFIC_MODE=seeded
+export NIGHTSHIFT_SEED=12345
+```
+
+PowerShell:
+
+```powershell
+$env:NIGHTSHIFT_TRAFFIC_MODE = "seeded"
+$env:NIGHTSHIFT_SEED = "12345"
+```
+
+To opt into generated live-mode traffic, use `NIGHTSHIFT_TRAFFIC_MODE=live`.
+Use `NIGHTSHIFT_SEED=<integer>` to reproduce the generated values. Without a
+seed, live mode uses nondeterministic system randomness. Detector thresholds
+and safety tiers are unchanged in live mode; a run may not trigger detection.
+The dashboard label is derived from the active traffic mode:
+"Seeded scenario (deterministic)" or "Live traffic".
+
 ---
 
 ## Git & Collaboration Rules

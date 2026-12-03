@@ -25,6 +25,7 @@ import ast
 import json
 import os
 import re
+import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -107,6 +108,8 @@ class DashboardState:
     hypotheses: List[Dict[str, Any]] = field(default_factory=list)
     remediation_record: Optional[Dict[str, Any]] = None
     evidence_validation_errors: List[str] = field(default_factory=list)
+    traffic_mode: str = "seeded"
+    traffic_seed: Optional[int] = None
     _run_start_mono: float = 0.0
     _active_run_id: int = 0
     _last_received_at: float = 0.0
@@ -134,6 +137,8 @@ class DashboardState:
         self.remediation_record = None
         self.evidence_validation_errors.clear()
         self._last_received_at = 0.0
+        self.traffic_mode = "seeded"
+        self.traffic_seed = None
 
     def add_evidence(
         self,
@@ -268,6 +273,8 @@ class DashboardState:
             "hypotheses": self.hypotheses,
             "remediation_record": self.remediation_record,
             "evidence_validation_errors": list(self.evidence_validation_errors),
+            "traffic_mode": self.traffic_mode,
+            "traffic_seed": self.traffic_seed,
         }
 
 
@@ -299,6 +306,29 @@ def _load_faults_catalogue(repo_root: Path = REPO_ROOT) -> List[Dict[str, Any]]:
         if items:
             return items
     return []
+
+
+def _get_traffic_config() -> Tuple[str, Optional[int]]:
+    """Return the dashboard traffic source and optional reproducibility seed."""
+    mode = os.environ.get("NIGHTSHIFT_TRAFFIC_MODE", "seeded").strip().lower()
+    if mode not in ("seeded", "live"):
+        mode = "seeded"
+    seed_text = os.environ.get("NIGHTSHIFT_SEED", "").strip()
+    seed = None
+    if seed_text:
+        try:
+            seed = int(seed_text)
+        except ValueError:
+            seed = None
+    return mode, seed
+
+
+def _live_metric_samples(seed: Optional[int]) -> List[float]:
+    """Generate opt-in live-mode traffic values from a seeded random generator."""
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    baseline = [round(rng.uniform(0.001, 0.015), 4) for _ in range(3)]
+    spike = [round(rng.uniform(0.08, 0.90), 4) for _ in range(6)]
+    return baseline + spike
 
 
 def _resolve_env_var(name: str, repo_root: Path = REPO_ROOT) -> Optional[str]:
@@ -784,9 +814,26 @@ def _run_fault_into_state(
 
     # Stage 1: Detected (pre-fault healthy baseline -> Fault jump -> Detected on one unified clock)
     ctx = _build_pre_llm_context(repo_root, fault_id, service, meta)
-    baseline = ctx["baseline_err"]
-    peak = ctx["peak_err"]
-    plateau_samples = ctx["plateau_samples"]
+    traffic_mode, traffic_seed = _get_traffic_config()
+    state.traffic_mode = traffic_mode
+    state.traffic_seed = traffic_seed
+    if traffic_mode == "live":
+        live_samples = _live_metric_samples(traffic_seed)
+        baseline = live_samples[0]
+        peak = max(live_samples[1:])
+        plateau_samples = live_samples[1:]
+        ctx["baseline_err"] = baseline
+        ctx["peak_err"] = peak
+        ctx["plateau_samples"] = plateau_samples
+        ctx["has_metric_evidence"] = True
+        ctx["metric_samples_raw"] = "\n".join(
+            f"live sample[{idx}] http_5xx_rate={value * 100:.2f}%"
+            for idx, value in enumerate(live_samples)
+        )
+    else:
+        baseline = ctx["baseline_err"]
+        peak = ctx["peak_err"]
+        plateau_samples = ctx["plateau_samples"]
     metric_is_measured = ctx["has_metric_evidence"]
     src_info = ctx["src_info"]
     fn_summary = ", ".join(src_info["functions"]) if src_info["functions"] else f"{service}_handler()"
@@ -1655,6 +1702,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span class="pill" id="inc-badge">&#9889; Incident: None yet</span>
       <span class="pill" id="verdict-badge">&#10004; Verdict: None yet</span>
       <span class="pill" id="mode-badge">&#9881; Mode: None yet</span>
+      <span class="pill" id="traffic-badge">&#127922; Seeded scenario (deterministic)</span>
       <span class="pill" id="cost-badge">&#129689; Cost: $0.0000</span>
       <span class="pill" id="ground-truth-badge" style="display:none;">&#127919; Ground Truth: --</span>
       <a class="pill" href="/final-results" onclick="event.preventDefault(); switchView('analytics');">&#128202; Final Benchmark</a>
@@ -2138,6 +2186,10 @@ async function refreshState() {
     : (st.verdict.includes("Resolved") ? "pill status-pill-pass" : "pill");
 
   document.getElementById("mode-badge").innerHTML = `&#9881; Mode: ${st.execution_mode || "None yet"}`;
+  const trafficLabel = st.traffic_mode === "live"
+    ? `Live traffic${st.traffic_seed !== null && st.traffic_seed !== undefined ? ` (seed ${st.traffic_seed})` : ""}`
+    : "Seeded scenario (deterministic)";
+  document.getElementById("traffic-badge").innerHTML = `&#127922; ${trafficLabel}`;
   const costLabel = st.execution_mode === "Heuristic Baseline" && st.cost_usd === 0
     ? "$0.0000 (heuristic baseline)"
     : `$${st.cost_usd.toFixed(4)}${st.tokens ? ` (${st.tokens} tok)` : ""}`;
