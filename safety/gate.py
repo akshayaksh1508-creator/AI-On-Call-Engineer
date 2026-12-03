@@ -17,6 +17,12 @@ from typing import Any, Iterable, List, Optional, Set, Tuple, Union
 from contracts.models import FixProposal, Hypothesis
 
 
+def _confidence_points(confidence: float) -> int:
+    """Convert the public 0-to-1 float interface to integer gate points."""
+    bounded = max(0.0, min(1.0, float(confidence)))
+    return int(bounded * 100)
+
+
 class RiskTier(str, Enum):
     """Risk tier classifications according to Architecture Section 6."""
     T0 = "T0"  # Read logs, metrics, code, history (always automatic)
@@ -420,7 +426,7 @@ class SafetyGate:
 
         # T1: Roll back deploy / revert config -> Automatic if confidence >= 0.80
         if tier == RiskTier.T1:
-            if request.confidence >= self.t1_confidence_threshold:
+            if _confidence_points(request.confidence) >= round(self.t1_confidence_threshold * 100):
                 return PolicyEvaluation(
                     decision=GateDecision.AUTOMATIC,
                     risk_tier=RiskTier.T1,
@@ -477,7 +483,10 @@ class SafetyGate:
                     incident_id=request.incident_id,
                 )
 
-            if request.confidence >= self.t2_confidence_threshold:
+            if (
+                _confidence_points(request.confidence)
+                >= round(self.t2_confidence_threshold * 100)
+            ):
                 return PolicyEvaluation(
                     decision=GateDecision.AUTOMATIC,
                     risk_tier=RiskTier.T2,

@@ -15,6 +15,16 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Sequence, Tuple
 
 
+# Integer-point weights used for evidence support. The public float interface
+# remains 0.0-1.0, while all arithmetic and threshold comparisons use points.
+INDEPENDENT_EVIDENCE_POINTS_PER_ITEM = 15
+DEPLOY_WINDOW_MATCH_POINTS = 25
+ERROR_CODE_PATH_MATCH_POINTS = 25
+RCA_VALIDATION_POINTS = 20
+MAX_EVIDENCE_SUPPORT_POINTS = 100
+GATE_THRESHOLD_POINTS = 85
+
+
 DEFAULT_BINS: Tuple[Tuple[str, float, float], ...] = (
     ("0.0-0.5", 0.0, 0.5),
     ("0.5-0.8", 0.5, 0.8),
@@ -27,18 +37,40 @@ def evidence_support_score(
     *,
     deploy_matches_window: bool,
     error_matches_code_path: bool,
+    rca_validated: bool = True,
 ) -> float:
-    """Score observable RCA support signals; this is not a probability estimate."""
+    """Expose observable RCA support as a float between 0 and 1."""
     if independent_evidence_count < 0:
         raise ValueError("independent_evidence_count cannot be negative")
 
-    score = (
-        0.10
-        + min(independent_evidence_count, 3) * 0.10
-        + (0.25 if deploy_matches_window else 0.0)
-        + (0.30 if error_matches_code_path else 0.0)
+    points = evidence_support_points(
+        independent_evidence_count,
+        deploy_matches_window=deploy_matches_window,
+        error_matches_code_path=error_matches_code_path,
+        rca_validated=rca_validated,
     )
-    return round(min(0.95, score), 2)
+    return round(points / 100.0, 2)
+
+
+def evidence_support_points(
+    independent_evidence_count: int,
+    *,
+    deploy_matches_window: bool,
+    error_matches_code_path: bool,
+    rca_validated: bool = True,
+) -> int:
+    """Compute evidence support with integer points and no float drift."""
+    if independent_evidence_count < 0:
+        raise ValueError("independent_evidence_count cannot be negative")
+
+    points = min(independent_evidence_count, 3) * INDEPENDENT_EVIDENCE_POINTS_PER_ITEM
+    if deploy_matches_window:
+        points += DEPLOY_WINDOW_MATCH_POINTS
+    if error_matches_code_path:
+        points += ERROR_CODE_PATH_MATCH_POINTS
+    if rca_validated:
+        points += RCA_VALIDATION_POINTS
+    return min(MAX_EVIDENCE_SUPPORT_POINTS, points)
 
 
 def deploy_matches_incident_window(
