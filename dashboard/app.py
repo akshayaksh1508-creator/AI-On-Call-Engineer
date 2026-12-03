@@ -106,6 +106,7 @@ class DashboardState:
     metric_series: List[Dict[str, Any]] = field(default_factory=list)
     hypotheses: List[Dict[str, Any]] = field(default_factory=list)
     remediation_record: Optional[Dict[str, Any]] = None
+    evidence_validation_errors: List[str] = field(default_factory=list)
     _run_start_mono: float = 0.0
     _active_run_id: int = 0
     _last_received_at: float = 0.0
@@ -131,7 +132,37 @@ class DashboardState:
         self.metric_series.clear()
         self.hypotheses.clear()
         self.remediation_record = None
+        self.evidence_validation_errors.clear()
         self._last_received_at = 0.0
+
+    def add_evidence(
+        self,
+        *,
+        raw_log: str,
+        stage: str,
+        timestamp: Optional[str] = None,
+    ) -> str:
+        """Add evidence in collection order and return a gap-free numeric ID."""
+        evidence_number = len(self.evidence_store) + 1
+        evidence_id = f"E{evidence_number}"
+        while evidence_id in self.evidence_store:
+            evidence_number += 1
+            evidence_id = f"E{evidence_number}"
+        self.evidence_store[evidence_id] = {
+            "evidence_id": evidence_id,
+            "raw_log": raw_log,
+            "stage": stage,
+            "timestamp": timestamp or time.strftime("%H:%M:%S", time.localtime()),
+        }
+        return evidence_id
+
+    def sorted_evidence_ids(self) -> List[str]:
+        return sorted(
+            self.evidence_store.keys(),
+            key=lambda evidence_id: int(evidence_id[1:])
+            if evidence_id.startswith("E") and evidence_id[1:].isdigit()
+            else 10_000,
+        )
 
     def push_event(self, ev: DashboardEventIn) -> Dict[str, Any]:
         now = max(time.time(), self._last_received_at + 0.002)
@@ -157,6 +188,16 @@ class DashboardState:
             "received_at": now,
         }
         self.timeline.append(timeline_item)
+
+        if "[Evidence:" in ev.message:
+            citation_match = re.search(r"\[Evidence:\s*([^\]]*)\]", ev.message)
+            if citation_match:
+                cited_ids = re.findall(r"E\d+", citation_match.group(1))
+                missing_ids = [eid for eid in cited_ids if eid not in self.evidence_store]
+                if missing_ids:
+                    error = f"Cited evidence IDs do not exist: {', '.join(sorted(set(missing_ids)))}"
+                    if error not in self.evidence_validation_errors:
+                        self.evidence_validation_errors.append(error)
 
         if ev.evidence_id:
             self.evidence_store[ev.evidence_id] = {
@@ -222,10 +263,11 @@ class DashboardState:
             "settings": self.settings_dict(),
             "timeline": self.timeline,
             "trace": self.trace,
-            "evidence_ids": list(self.evidence_store.keys()),
+            "evidence_ids": self.sorted_evidence_ids(),
             "metric_series": self.metric_series,
             "hypotheses": self.hypotheses,
             "remediation_record": self.remediation_record,
+            "evidence_validation_errors": list(self.evidence_validation_errors),
         }
 
 
@@ -464,7 +506,6 @@ def _inspect_source_ast(repo_root: Path, fault_id: str, service: str) -> Dict[st
         "functions": functions[:2],
         "snippet": "\n".join(lines[:120]),
     }
-
 
 def _extract_diff_summary(diff_text: str, target_file: str) -> str:
     """Return a concise single-line summary of the first real code change (skipping docstrings)."""
@@ -821,21 +862,20 @@ def _run_fault_into_state(
             execution_mode=exec_mode,
         )
     )
+    change_evidence_id = None
+    if ctx["has_change_evidence"]:
+        change_evidence_id = state.add_evidence(
+            raw_log=json.dumps(ctx["changes"], indent=2, sort_keys=True),
+            stage="Investigating",
+        )
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "list_changes",
         "tool_args": {"service": service, "limit": 3},
         "tool_output": json.dumps(ctx["changes"]),
-        "evidence_id": "E4" if ctx["has_change_evidence"] else None,
+        "evidence_id": change_evidence_id,
         "timestamp": time.strftime("%H:%M:%S", time.localtime()),
     })
-    if ctx["has_change_evidence"]:
-        state.evidence_store["E4"] = {
-            "evidence_id": "E4",
-            "raw_log": json.dumps(ctx["changes"], indent=2, sort_keys=True),
-            "stage": "Investigating",
-            "timestamp": time.strftime("%H:%M:%S", time.localtime()),
-        }
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "service_map",
@@ -844,6 +884,12 @@ def _run_fault_into_state(
         "evidence_id": None,
         "timestamp": time.strftime("%H:%M:%S", time.localtime()),
     })
+    log_evidence_id = None
+    if ctx["has_log_evidence"]:
+        log_evidence_id = state.add_evidence(
+            raw_log="\n".join(ctx["log_lines"]),
+            stage="Investigating",
+        )
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "query_logs",
@@ -853,16 +899,15 @@ def _run_fault_into_state(
             if ctx["has_log_evidence"]
             else "No fixture log entries returned; reported symptoms are not telemetry."
         ),
-        "evidence_id": "E1" if ctx["has_log_evidence"] else None,
+        "evidence_id": log_evidence_id,
         "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
     })
-    if ctx["has_log_evidence"]:
-        state.evidence_store["E1"] = {
-            "evidence_id": "E1",
-            "raw_log": "\n".join(ctx["log_lines"]),
-            "stage": "Investigating",
-            "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
-        }
+    metric_evidence_id = None
+    if ctx["has_metric_evidence"]:
+        metric_evidence_id = state.add_evidence(
+            raw_log=ctx["metric_samples_raw"],
+            stage="Investigating",
+        )
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "query_metrics",
@@ -872,16 +917,9 @@ def _run_fault_into_state(
             if metric_is_measured
             else "No fixture metric samples returned; chart fallback values are illustrative only."
         ),
-        "evidence_id": "E2" if ctx["has_metric_evidence"] else None,
+        "evidence_id": metric_evidence_id,
         "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
     })
-    if ctx["has_metric_evidence"]:
-        state.evidence_store["E2"] = {
-            "evidence_id": "E2",
-            "raw_log": ctx["metric_samples_raw"],
-            "stage": "Investigating",
-            "timestamp": time.strftime("%H:%M:%S", time.localtime()),
-        }
 
     from safety.calibration import deploy_matches_incident_window, evidence_support_score
 
@@ -1013,12 +1051,8 @@ def _run_fault_into_state(
     t_rca_done = round(time.monotonic() - run_start, 3)
     rca_evidence_ids = [
         evidence_id
-        for evidence_id, available in (
-            ("E1", ctx["has_log_evidence"]),
-            ("E2", ctx["has_metric_evidence"]),
-            ("E4", ctx["has_change_evidence"]),
-        )
-        if available
+        for evidence_id in (log_evidence_id, metric_evidence_id, change_evidence_id)
+        if evidence_id is not None
     ]
     evidence_citation = ", ".join(rca_evidence_ids) if rca_evidence_ids else "none"
     state.push_event(
@@ -1064,7 +1098,7 @@ def _run_fault_into_state(
         evidence = []
         if ctx["has_log_evidence"]:
             evidence.append(Evidence(
-                id="E1",
+                id=log_evidence_id or "E1",
                 type="log",
                 ref=f"{service} error logs",
                 excerpt="\n".join(ctx["log_lines"]),
@@ -1072,7 +1106,7 @@ def _run_fault_into_state(
             ))
         if ctx["has_metric_evidence"]:
             evidence.append(Evidence(
-                id="E2",
+                id=metric_evidence_id or "E2",
                 type="metric",
                 ref="http_5xx_rate",
                 excerpt=ctx["metric_samples_raw"],
@@ -1080,7 +1114,7 @@ def _run_fault_into_state(
             ))
         if ctx["has_change_evidence"]:
             evidence.append(Evidence(
-                id="E4",
+                id=change_evidence_id or "E4",
                 type="commit",
                 ref=str(change.get("id", change.get("change_id", ""))),
                 excerpt=json.dumps(change, sort_keys=True),
@@ -1116,7 +1150,7 @@ def _run_fault_into_state(
                 error_matches_code_path=False,
             ),
             "cause": f"Downstream dependency timeout or error propagation from {alt_svc_2} to {service}",
-            "evidence_ids": ["E2"] if ctx["has_metric_evidence"] else [],
+            "evidence_ids": [metric_evidence_id] if metric_evidence_id else [],
         },
         {
             "rank": 3,
@@ -1127,7 +1161,7 @@ def _run_fault_into_state(
                 error_matches_code_path=False,
             ),
             "cause": f"Connection pool saturation or transient latency spike in {alt_svc_3}",
-            "evidence_ids": ["E2"] if ctx["has_metric_evidence"] else [],
+            "evidence_ids": [metric_evidence_id] if metric_evidence_id else [],
         },
     ]
 
@@ -1142,6 +1176,12 @@ def _run_fault_into_state(
             if proposal_diff
             else "No code diff generated"
         )
+        patch_evidence_id = None
+        if proposal_diff:
+            patch_evidence_id = state.add_evidence(
+                raw_log=proposal_diff,
+                stage="Proposed",
+            )
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
@@ -1150,7 +1190,7 @@ def _run_fault_into_state(
                 tool_name="propose_fix",
                 tool_args={"type": prop.type, "risk_tier": prop.risk_tier, "target_service": prop.target_service},
                 tool_output=diff_summary,
-                evidence_id="E3" if proposal_diff else None,
+                evidence_id=patch_evidence_id,
                 raw_log=proposal_diff or None,
                 message=f"Proposed {prop.risk_tier} {prop.type}: {diff_summary}",
                 tokens=tokens_used,
@@ -2126,7 +2166,10 @@ async function refreshState() {
     `<details class="tool-call"><summary>Step ${tr.step}: ${tr.tool_name}</summary><pre class="raw-log">${JSON.stringify(tr.tool_args)}\\nOutput: ${tr.tool_output}</pre>${tr.evidence_id ? `<button class="ev-chip evidence-btn" style="margin-top:8px;" onclick="openEvidence('${tr.evidence_id}')">${tr.evidence_id}</button>` : ""}</details>`
   ).join("");
 
-  document.getElementById("evidence-buttons").innerHTML = st.evidence_ids.map(eid =>
+  const sortedEvidenceIds = [...st.evidence_ids].sort((a, b) =>
+    Number((a.match(/E([0-9]+)/)||["","0"])[1]) - Number((b.match(/E([0-9]+)/)||["","0"])[1])
+  );
+  document.getElementById("evidence-buttons").innerHTML = sortedEvidenceIds.map(eid =>
     `<button class="ev-chip evidence-btn" data-evidence-id="${eid}" onclick="openEvidence('${eid}')">${eid}</button>`
   ).join("");
   if (!st.evidence_ids.length) {

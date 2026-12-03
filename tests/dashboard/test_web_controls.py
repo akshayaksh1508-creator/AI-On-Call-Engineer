@@ -81,16 +81,22 @@ class TestWebControls(unittest.TestCase):
         self.assertEqual(st["verdict"], "Resolved")
         self.assertEqual(st["detector_state"], "Idle")
         self.assertIsNotNone(st["revealed_ground_truth"])
-        self.assertTrue({"E1", "E2"}.issubset(set(st["evidence_ids"])))
+        self.assertTrue({"E1", "E2", "E3", "E4"}.issubset(set(st["evidence_ids"])))
         stages = [item["stage"] for item in st["timeline"]]
         self.assertLess(stages.index("Sandbox"), stages.index("SafetyGate"))
         self.assertIn("tests and failing-request reproduction both passed", " ".join(
             item["message"] for item in st["timeline"] if item["stage"] == "Sandbox"
         ))
         rca_event = next(item for item in st["timeline"] if item["message"].startswith("RCA "))
-        self.assertEqual(set(rca_event["evidence_ids"]), {"E1", "E2", "E4"})
-        self.assertIn("TypeError", self.client.get("/api/evidence/E1").json()["raw_log"])
-        self.assertIn("81.82%", self.client.get("/api/evidence/E2").json()["raw_log"])
+        self.assertEqual(set(rca_event["evidence_ids"]), {"E1", "E2", "E3"})
+        self.assertIn("TypeError", self.client.get("/api/evidence/E2").json()["raw_log"])
+        self.assertIn("81.82%", self.client.get("/api/evidence/E3").json()["raw_log"])
+        self.assertIn("@@", self.client.get("/api/evidence/E4").json()["raw_log"])
+        evidence_numbers = [int(eid[1:]) for eid in st["evidence_ids"]]
+        self.assertEqual(evidence_numbers, list(range(1, len(evidence_numbers) + 1)))
+        self.assertEqual(st["evidence_validation_errors"], [])
+        html = self.client.get("/").text
+        self.assertIn("sortedEvidenceIds", html)
         resolved_event = next(item for item in st["timeline"] if item["stage"] == "Resolved")
         self.assertIn("81.8% -> 0.20%", resolved_event["message"])
         self.assertIn(
@@ -254,29 +260,29 @@ class TestWebControls(unittest.TestCase):
         self.assertLess(tool_names.index("query_logs"), tool_names.index("read_file"))
 
         e1 = self.client.get("/api/evidence/E1").json()
-        self.assertIn("ERROR", e1["raw_log"])
+        self.assertIn("dep_20261122_v1.0.1", e1["raw_log"])
         e2 = self.client.get("/api/evidence/E2").json()
-        self.assertIn("http_5xx_rate", e2["raw_log"])
+        self.assertIn("ERROR", e2["raw_log"])
         e3 = self.client.get("/api/evidence/E3").json()
-        self.assertIn("@@", e3["raw_log"])
+        self.assertIn("http_5xx_rate", e3["raw_log"])
         e4 = self.client.get("/api/evidence/E4").json()
-        self.assertIn("dep_20261122_v1.0.1", e4["raw_log"])
+        self.assertIn("@@", e4["raw_log"])
 
         rca_timeline = next(
             item for item in st["timeline"]
             if item["message"].startswith("RCA ")
         )
-        self.assertIn("Evidence: E1, E2, E4", rca_timeline["message"])
-        self.assertEqual(rca_timeline["evidence_ids"], ["E1", "E2", "E4"])
+        self.assertIn("Evidence: E2, E3, E1", rca_timeline["message"])
+        self.assertEqual(rca_timeline["evidence_ids"], ["E2", "E3", "E1"])
         self.assertIn("TypeError: 'NoneType' object is not subscriptable", rca_timeline["message"])
-        self.assertIn("TypeError", e1["raw_log"])
-        self.assertIn("http_5xx_rate", e2["raw_log"])
-        self.assertIn("requests=", e2["raw_log"])
-        self.assertEqual(st["hypotheses"][0]["evidence_ids"], ["E1", "E2", "E4"])
+        self.assertIn("TypeError", e2["raw_log"])
+        self.assertIn("http_5xx_rate", e3["raw_log"])
+        self.assertIn("requests=", e3["raw_log"])
+        self.assertEqual(st["hypotheses"][0]["evidence_ids"], ["E2", "E3", "E1"])
         proposed = next(item for item in st["timeline"] if item["stage"] == "Proposed")
         self.assertIn("+ if discount is not None and (", proposed["message"])
-        self.assertIn("else None", e3["raw_log"])
-        self.assertIn("status_code=422", e3["raw_log"])
+        self.assertIn("else None", e4["raw_log"])
+        self.assertIn("status_code=422", e4["raw_log"])
 
         tl_det = next(t for t in st["timeline"] if t["stage"] == "Detected")
         gr_det = next(p for p in st["metric_series"] if p.get("marker") == "Detected")
@@ -311,6 +317,22 @@ class TestWebControls(unittest.TestCase):
             _normalize_rca_terminology("Null discount dict dereference in create_order()."),
             "TypeError: 'NoneType' object is not subscriptable in create_order().",
         )
+
+    def test_evidence_ids_are_gap_free_numeric_and_citation_is_validated(self):
+        from dashboard.app import DashboardState, DashboardEventIn
+
+        state = DashboardState()
+        for index in range(10):
+            state.add_evidence(raw_log=f"raw evidence {index}", stage="Investigating")
+
+        ids = state.sorted_evidence_ids()
+        self.assertEqual(ids, [f"E{index}" for index in range(1, 11)])
+        state.push_event(DashboardEventIn(
+            incident_id="inc_test",
+            stage="Investigating",
+            message="RCA [Evidence: E1, E99]",
+        ))
+        self.assertIn("E99", " ".join(state.evidence_validation_errors))
 
     def test_missing_fixture_data_is_not_counted_as_evidence(self):
         context = _build_pre_llm_context(
