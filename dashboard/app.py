@@ -964,7 +964,10 @@ def _run_fault_into_state(
     diagnostic_system_prompt = (
         "You are NightShift SRE. Using only the provided logs, recent changes, metrics, and source, "
         "state the most likely root cause in one concise sentence. Preserve exact Python exception "
-        "terminology from the logs; do not describe Python exceptions as null-pointer dereferences."
+        "terminology from the logs; do not describe Python exceptions as null-pointer dereferences. "
+        "Copy the exact exception type and message verbatim from the logs. "
+        "Use `None` for Python, never `null` or 'null pointer'. "
+        "If a change/deployment event is among the evidence, include its version and commit ID exactly as given."
     )
     if ctx["has_log_evidence"] and any(
         "TypeError: 'NoneType' object is not subscriptable" in line for line in ctx["log_lines"]
