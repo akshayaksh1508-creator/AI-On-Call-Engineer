@@ -11,6 +11,7 @@ Owner: Person B (Brain & Trust)
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Sequence, Tuple
 
 
@@ -19,6 +20,64 @@ DEFAULT_BINS: Tuple[Tuple[str, float, float], ...] = (
     ("0.5-0.8", 0.5, 0.8),
     ("0.8-1.0", 0.8, 1.01),
 )
+
+
+def evidence_support_score(
+    independent_evidence_count: int,
+    *,
+    deploy_matches_window: bool,
+    error_matches_code_path: bool,
+) -> float:
+    """Score observable RCA support signals; this is not a probability estimate."""
+    if independent_evidence_count < 0:
+        raise ValueError("independent_evidence_count cannot be negative")
+
+    score = (
+        0.10
+        + min(independent_evidence_count, 3) * 0.10
+        + (0.25 if deploy_matches_window else 0.0)
+        + (0.30 if error_matches_code_path else 0.0)
+    )
+    return round(min(0.95, score), 2)
+
+
+def deploy_matches_incident_window(
+    changes: Sequence[Dict[str, Any]],
+    incident_started_at: Any,
+    *,
+    expected_change_id: str | None = None,
+    window_before_seconds: float = 1800.0,
+    window_after_seconds: float = 120.0,
+) -> bool:
+    """Return whether a deploy timestamp falls within 30 minutes before detection."""
+    def as_timestamp(value: Any) -> float | None:
+        if isinstance(value, (int, float)):
+            return float(value)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+
+    incident_ts = as_timestamp(incident_started_at)
+    if incident_ts is None:
+        return False
+
+    for change in changes:
+        if expected_change_id and str(
+            change.get("id", change.get("change_id", ""))
+        ) != expected_change_id:
+            continue
+        change_ts = as_timestamp(
+            change.get("timestamp", change.get("ts", change.get("date")))
+        )
+        if change_ts is not None and incident_ts - window_before_seconds <= change_ts <= incident_ts + window_after_seconds:
+            return True
+    return False
 
 
 @dataclass

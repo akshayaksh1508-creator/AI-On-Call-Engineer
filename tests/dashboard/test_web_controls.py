@@ -3,7 +3,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from dashboard.app import create_dashboard_app
+from dashboard.app import _build_pre_llm_context, _normalize_rca_terminology, create_dashboard_app
+from verifier.recovery import ProductionRecoveryChecker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -14,9 +15,22 @@ class TestWebControls(unittest.TestCase):
         from unittest.mock import patch
 
         self._prev_fast = os.environ.get("NIGHTSHIFT_FAST_TEST")
+        self._prev_demo = os.environ.get("NIGHTSHIFT_DEMO_MODE")
         os.environ["NIGHTSHIFT_FAST_TEST"] = "1"
+        os.environ["NIGHTSHIFT_DEMO_MODE"] = "true"
         self._env_patch = patch("dashboard.app._resolve_env_var", return_value=None)
         self._env_patch.start()
+        clock = [1700000000.0]
+        self._recovery_patch = patch(
+            "deployer.executor.ProductionRecoveryChecker",
+            side_effect=lambda **_kwargs: ProductionRecoveryChecker(
+                required_stable_seconds=10.0,
+                timeout_seconds=15.0,
+                time_fn=lambda: clock[0],
+                sleep_fn=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            ),
+        )
+        self._recovery_patch.start()
         self.app = create_dashboard_app()
         self.client = TestClient(self.app)
 
@@ -24,10 +38,15 @@ class TestWebControls(unittest.TestCase):
         import os
 
         self._env_patch.stop()
+        self._recovery_patch.stop()
         if self._prev_fast is None:
             os.environ.pop("NIGHTSHIFT_FAST_TEST", None)
         else:
             os.environ["NIGHTSHIFT_FAST_TEST"] = self._prev_fast
+        if self._prev_demo is None:
+            os.environ.pop("NIGHTSHIFT_DEMO_MODE", None)
+        else:
+            os.environ["NIGHTSHIFT_DEMO_MODE"] = self._prev_demo
 
     def test_initial_state_neutral_and_no_time_tabs(self):
         st = self.client.get("/api/state").json()
@@ -62,6 +81,22 @@ class TestWebControls(unittest.TestCase):
         self.assertEqual(st["verdict"], "Resolved")
         self.assertEqual(st["detector_state"], "Idle")
         self.assertIsNotNone(st["revealed_ground_truth"])
+        self.assertTrue({"E1", "E2"}.issubset(set(st["evidence_ids"])))
+        stages = [item["stage"] for item in st["timeline"]]
+        self.assertLess(stages.index("Sandbox"), stages.index("SafetyGate"))
+        self.assertIn("tests and failing-request reproduction both passed", " ".join(
+            item["message"] for item in st["timeline"] if item["stage"] == "Sandbox"
+        ))
+        rca_event = next(item for item in st["timeline"] if item["message"].startswith("RCA "))
+        self.assertEqual(set(rca_event["evidence_ids"]), {"E1", "E2", "E4"})
+        self.assertIn("TypeError", self.client.get("/api/evidence/E1").json()["raw_log"])
+        self.assertIn("81.82%", self.client.get("/api/evidence/E2").json()["raw_log"])
+        resolved_event = next(item for item in st["timeline"] if item["stage"] == "Resolved")
+        self.assertIn("81.8% -> 0.20%", resolved_event["message"])
+        self.assertIn(
+            "peak observed error rate 81.8%; final measured error rate 0.20%",
+            st["remediation_record"]["postmortem_summary"],
+        )
         # 1. No fault name leak in incident_id, timeline, or evidence IDs
         self.assertNotIn("fault_0", st["incident_id"])
         for ev_id in st["evidence_ids"]:
@@ -80,6 +115,14 @@ class TestWebControls(unittest.TestCase):
         markers = [pt.get("marker") for pt in st["metric_series"] if pt.get("marker")]
         for required in ("Fault", "Detected", "Fix promoted", "Recovered"):
             self.assertIn(required, markers)
+        recovery_samples = [
+            point for point in st["metric_series"]
+            if point.get("measured") and point.get("t_sec", -1) >= 0
+        ]
+        self.assertGreaterEqual(len(recovery_samples), 11)
+        self.assertIn("No samples", self.client.get("/").text)
+        self.assertIn("Math.min(100", self.client.get("/").text)
+        self.assertIn("white-space: pre-wrap", self.client.get("/").text)
 
     def test_live_source_change_alters_diagnosis(self):
         buggy_path = REPO_ROOT / "faults" / "catalog" / "fault_001_bad_deploy" / "buggy_app.py"
@@ -216,6 +259,24 @@ class TestWebControls(unittest.TestCase):
         self.assertIn("http_5xx_rate", e2["raw_log"])
         e3 = self.client.get("/api/evidence/E3").json()
         self.assertIn("@@", e3["raw_log"])
+        e4 = self.client.get("/api/evidence/E4").json()
+        self.assertIn("dep_20261122_v1.0.1", e4["raw_log"])
+
+        rca_timeline = next(
+            item for item in st["timeline"]
+            if item["message"].startswith("RCA ")
+        )
+        self.assertIn("Evidence: E1, E2, E4", rca_timeline["message"])
+        self.assertEqual(rca_timeline["evidence_ids"], ["E1", "E2", "E4"])
+        self.assertIn("TypeError: 'NoneType' object is not subscriptable", rca_timeline["message"])
+        self.assertIn("TypeError", e1["raw_log"])
+        self.assertIn("http_5xx_rate", e2["raw_log"])
+        self.assertIn("requests=", e2["raw_log"])
+        self.assertEqual(st["hypotheses"][0]["evidence_ids"], ["E1", "E2", "E4"])
+        proposed = next(item for item in st["timeline"] if item["stage"] == "Proposed")
+        self.assertIn("+ if discount is not None and (", proposed["message"])
+        self.assertIn("else None", e3["raw_log"])
+        self.assertIn("status_code=422", e3["raw_log"])
 
         tl_det = next(t for t in st["timeline"] if t["stage"] == "Detected")
         gr_det = next(p for p in st["metric_series"] if p.get("marker") == "Detected")
@@ -238,6 +299,82 @@ class TestWebControls(unittest.TestCase):
         self.assertIn("Ground truth (revealed after run)", html)
         self.assertIn("Ranked Top-3 Hypotheses", html)
         self.assertIn("PR / Rollback Record", html)
+        self.assertIn("function renderInlineCode(value)", html)
+        self.assertIn("renderInlineCode(t.message)", html)
+
+    def test_python_null_pointer_wording_is_normalized(self):
+        self.assertEqual(
+            _normalize_rca_terminology("Null pointer dereference in checkout"),
+            "None-value access in checkout",
+        )
+        self.assertEqual(
+            _normalize_rca_terminology("Null discount dict dereference in create_order()."),
+            "TypeError: 'NoneType' object is not subscriptable in create_order().",
+        )
+
+    def test_missing_fixture_data_is_not_counted_as_evidence(self):
+        context = _build_pre_llm_context(
+            REPO_ROOT,
+            "fault_025_poison_pill_payload",
+            "orders",
+            {
+                "culprit_change": "dep_20261123_v1.0.18",
+                "visible_symptoms": ["Synthetic held-out curveball symptom"],
+            },
+        )
+
+        self.assertFalse(context["has_log_evidence"])
+        self.assertFalse(context["has_metric_evidence"])
+        self.assertFalse(context["has_change_evidence"])
+        self.assertEqual(context["metric_samples_raw"], "")
+
+    def test_curveball_without_fixture_metrics_uses_illustrative_chart_data(self):
+        response = self.client.post(
+            "/api/control/curveball",
+            json={"fault_id": "fault_025_poison_pill_payload"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["verdict"], "Escalated")
+
+        state = self.client.get("/api/state").json()
+        rca = next(item for item in state["timeline"] if item["message"].startswith("RCA "))
+        self.assertIn("Evidence: none", rca["message"])
+        self.assertEqual(state["evidence_ids"], [])
+        self.assertEqual(
+            state["remediation_record"]["diff"],
+            "No code diff available (escalated/config)",
+        )
+        detection = next(item for item in state["timeline"] if item["stage"] == "Detected")
+        self.assertIn("no fixture metric samples are available", detection["message"])
+        self.assertNotIn("22.0%", detection["message"])
+        self.assertIn(
+            "fixture peak error rate unavailable; chart fallback values are illustrative",
+            state["remediation_record"]["postmortem_summary"],
+        )
+        self.assertFalse(any(
+            evidence_id in ("E1", "E2", "E4")
+            for item in state["trace"]
+            for evidence_id in ([item["evidence_id"]] if item["evidence_id"] else [])
+        ))
+
+        chart_samples = [
+            point for point in state["metric_series"]
+            if point.get("marker") in ("Fault", "Detected")
+        ]
+        self.assertTrue(chart_samples)
+        self.assertTrue(all(point.get("measured") is False for point in chart_samples))
+        metrics_trace = next(item for item in state["trace"] if item["tool_name"] == "query_metrics")
+        self.assertIn("No fixture metric samples", metrics_trace["tool_output"])
+        logs_trace = next(item for item in state["trace"] if item["tool_name"] == "query_logs")
+        self.assertIn("reported symptoms are not telemetry", logs_trace["tool_output"])
+        self.assertIn(
+            "Illustrative fallback (no fixture metrics)",
+            self.client.get("/").text,
+        )
+        self.assertIn(
+            "No raw logs, metric samples, change records, or patch diff were returned",
+            self.client.get("/").text,
+        )
 
     def test_scenario_07_three_runs_cross_service_and_curveball_matrix(self):
         # 1. Run Scenario 07 three times and verify consistent SQL/log-grounded RCA & calibrated confidence
