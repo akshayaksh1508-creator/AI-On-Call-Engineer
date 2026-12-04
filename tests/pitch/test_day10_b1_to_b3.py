@@ -9,10 +9,12 @@ Verifies:
 
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pitch.safety_demo import run_safety_demo_rehearsal
 
@@ -57,10 +59,11 @@ class TestDay10TasksB1ToB3(unittest.TestCase):
 
     def test_03_safety_demo_triggers_t3_rollback_and_kill_switch_live(self) -> None:
         """Exit criterion B3: T3 escalation, auto-rollback, and kill switch all trigger live."""
-        res = run_safety_demo_rehearsal(
-            repo_root=REPO_ROOT,
-            out_path=self.out_dir / "safety_demo.json",
-        )
+        with patch.dict(os.environ, {"NIGHTSHIFT_DEMO_MODE": "true"}):
+            res = run_safety_demo_rehearsal(
+                repo_root=REPO_ROOT,
+                out_path=self.out_dir / "safety_demo.json",
+            )
         self.assertTrue(res["t3_escalation"]["triggered"])
         self.assertTrue(res["auto_rollback"]["triggered"])
         self.assertTrue(res["kill_switch"]["triggered"])
