@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -18,9 +19,40 @@ from contracts.models import FixProposal, Hypothesis
 
 
 def _confidence_points(confidence: float) -> int:
-    """Convert the public 0-to-1 float interface to integer gate points."""
-    bounded = max(0.0, min(1.0, float(confidence)))
+    """Convert confidence to integer gate points; invalid values fail closed.
+
+    The public interface remains a 0.0-1.0 float. Non-numeric, boolean, NaN,
+    and infinite values return -1 so they cannot satisfy an automatic gate.
+    """
+    if isinstance(confidence, bool):
+        return -1
+
+    try:
+        value = float(confidence)
+    except (TypeError, ValueError, OverflowError):
+        return -1
+
+    if not math.isfinite(value):
+        return -1
+
+    bounded = max(0.0, min(1.0, value))
     return int(bounded * 100)
+
+
+def _format_confidence(confidence: Any) -> str:
+    """Format confidence safely for policy messages, including invalid input."""
+    if isinstance(confidence, bool):
+        return repr(confidence)
+
+    try:
+        value = float(confidence)
+    except (TypeError, ValueError, OverflowError):
+        return repr(confidence)
+
+    if not math.isfinite(value):
+        return repr(value)
+
+    return f"{value:.2f}"
 
 
 class RiskTier(str, Enum):
@@ -412,6 +444,8 @@ class SafetyGate:
         if preflight_result is not None:
             return preflight_result
 
+        confidence_label = _format_confidence(request.confidence)
+
         # 6. Evaluate Tier-Specific Policy (Section 6)
         # T0: Read logs, metrics, code, history -> Always automatic
         if tier == RiskTier.T0:
@@ -432,7 +466,7 @@ class SafetyGate:
                     risk_tier=RiskTier.T1,
                     reason=(
                         f"T1 {request.action_type} approved automatically: "
-                        f"confidence ({request.confidence:.2f}) >= threshold ({self.t1_confidence_threshold:.2f})"
+                        f"confidence ({confidence_label}) >= threshold ({self.t1_confidence_threshold:.2f})"
                     ),
                     allowed=True,
                     requires_approval=False,
@@ -444,7 +478,7 @@ class SafetyGate:
                     risk_tier=RiskTier.T1,
                     reason=(
                         f"T1 {request.action_type} requires human approval: "
-                        f"confidence ({request.confidence:.2f}) < threshold ({self.t1_confidence_threshold:.2f})"
+                        f"confidence ({confidence_label}) < threshold ({self.t1_confidence_threshold:.2f})"
                     ),
                     allowed=False,
                     requires_approval=True,
@@ -492,7 +526,7 @@ class SafetyGate:
                     risk_tier=RiskTier.T2,
                     reason=(
                         f"T2 code patch approved automatically in demo environment: "
-                        f"evidence support score ({request.confidence:.2f}) >= threshold ({self.t2_confidence_threshold:.2f})"
+                        f"evidence support score ({confidence_label}) >= threshold ({self.t2_confidence_threshold:.2f})"
                     ),
                     allowed=True,
                     requires_approval=False,
@@ -504,7 +538,7 @@ class SafetyGate:
                     risk_tier=RiskTier.T2,
                     reason=(
                         f"T2 code patch requires human approval: "
-                        f"evidence support score ({request.confidence:.2f}) < threshold ({self.t2_confidence_threshold:.2f})"
+                        f"evidence support score ({confidence_label}) < threshold ({self.t2_confidence_threshold:.2f})"
                     ),
                     allowed=False,
                     requires_approval=True,
