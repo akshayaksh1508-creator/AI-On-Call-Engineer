@@ -75,10 +75,12 @@ class Fixer:
         if path.is_absolute() or ".." in path.parts or "\\" in target_file:
             raise FixValidationError(f"Unsafe patch path: {target_file}")
 
+        before_text = before if not before or before.endswith(("\n", "\r")) else before + "\n"
+        after_text = after if not after or after.endswith(("\n", "\r")) else after + "\n"
         body = "".join(
             difflib.unified_diff(
-                before.splitlines(keepends=True),
-                after.splitlines(keepends=True),
+                before_text.splitlines(keepends=True),
+                after_text.splitlines(keepends=True),
                 fromfile=f"a/{target_file}",
                 tofile=f"b/{target_file}",
             )
@@ -146,14 +148,26 @@ class Fixer:
         if "discount" in cause and (
             "none" in cause or "null" in cause or "typeerror" in cause
         ):
+            old_expression = 'discount_code = discount["code"]'
+            expression_start = source.index(old_expression)
+            line_start = source.rfind("\n", 0, expression_start) + 1
+            indent = source[line_start:expression_start]
+            replacement = (
+                "if discount is not None and (\n"
+                f"{indent}    not isinstance(discount, dict)\n"
+                f"{indent}    or not isinstance(discount.get(\"code\"), str)\n"
+                "):\n"
+                f"{indent}    raise HTTPException(status_code=422, detail=\"discount must be an object with a string code\")\n"
+                f"{indent}discount_code = discount.get(\"code\") if discount is not None else None"
+            )
             repaired = Fixer._replace_exactly_once(
                 source,
-                'discount_code = discount["code"]',
-                'discount_code = discount.get("code") if isinstance(discount, dict) else None',
+                old_expression,
+                replacement,
                 "optional discount handling",
             )
 
-            return repaired, "Added defensive handling for an optional discount."
+            return repaired, "Allowed an absent discount and rejected malformed discount payloads."
 
         # Fault 002: Prevent out-of-range pagination boundary access.
         if (

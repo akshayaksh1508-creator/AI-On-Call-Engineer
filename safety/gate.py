@@ -9,12 +9,50 @@ from __future__ import annotations
 import os
 import re
 import time
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, List, Optional, Set, Tuple, Union
 
 from contracts.models import FixProposal, Hypothesis
+
+
+def _confidence_points(confidence: float) -> int:
+    """Convert confidence to integer gate points; invalid values fail closed.
+
+    The public interface remains a 0.0-1.0 float. Non-numeric, boolean, NaN,
+    and infinite values return -1 so they cannot satisfy an automatic gate.
+    """
+    if isinstance(confidence, bool):
+        return -1
+
+    try:
+        value = float(confidence)
+    except (TypeError, ValueError, OverflowError):
+        return -1
+
+    if not math.isfinite(value):
+        return -1
+
+    bounded = max(0.0, min(1.0, value))
+    return int(bounded * 100)
+
+
+def _format_confidence(confidence: Any) -> str:
+    """Format confidence safely for policy messages, including invalid input."""
+    if isinstance(confidence, bool):
+        return repr(confidence)
+
+    try:
+        value = float(confidence)
+    except (TypeError, ValueError, OverflowError):
+        return repr(confidence)
+
+    if not math.isfinite(value):
+        return repr(value)
+
+    return f"{value:.2f}"
 
 
 class RiskTier(str, Enum):
@@ -42,7 +80,9 @@ class ActionRequest:
     confidence: float = 1.0
     diff: Optional[str] = None
     affected_paths: Optional[List[str]] = None
-    environment: str = "demo"  # "demo", "production", "staging"
+    environment: str = "production"  # "demo", "production", "staging"
+    sandbox_tests_passed: bool = False
+    sandbox_repro_passed: bool = False
     rationale: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -138,7 +178,7 @@ class SafetyGate:
         allowed_services: Optional[Iterable[str]] = None,
         allowed_path_prefixes: Optional[Iterable[str]] = None,
         kill_switch_path: Optional[Union[str, Path]] = None,
-        demo_mode: bool = True,
+        demo_mode: Optional[bool] = None,
     ) -> None:
         self.cooldown_seconds = float(cooldown_seconds)
         self.t1_confidence_threshold = float(t1_confidence_threshold)
@@ -150,7 +190,13 @@ class SafetyGate:
             tuple(allowed_path_prefixes) if allowed_path_prefixes is not None else DEFAULT_ALLOWED_PATH_PREFIXES
         )
         self.kill_switch_path: Optional[Path] = Path(kill_switch_path) if kill_switch_path else None
-        self.demo_mode = demo_mode
+        if demo_mode is None:
+            configured_demo_mode = os.getenv("NIGHTSHIFT_DEMO_MODE", "false").strip().lower()
+            if configured_demo_mode not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+                raise ValueError("NIGHTSHIFT_DEMO_MODE must be a boolean value")
+            self.demo_mode = configured_demo_mode in {"1", "true", "yes", "on"}
+        else:
+            self.demo_mode = bool(demo_mode)
 
         self._kill_switch_active: bool = False
         self._kill_switch_reason: str = ""
@@ -175,7 +221,11 @@ class SafetyGate:
         if self._kill_switch_active:
             return True
 
-        env_val = os.getenv("NIGHTSHIFT_KILL_SWITCH", "").lower().strip()
+        env_val = (
+            os.getenv("NIGHTSHIFT_KILL_SWITCH")
+            or os.getenv("SAFETY_KILL_SWITCH")
+            or ""
+        ).lower().strip()
         if env_val in ("1", "true", "yes", "on"):
             return True
 
@@ -313,6 +363,63 @@ class SafetyGate:
     # Evaluation Logic
     # -------------------------------------------------------------------------
 
+    def preflight(
+        self,
+        request: ActionRequest,
+        now: Optional[float] = None,
+    ) -> Optional[PolicyEvaluation]:
+        """Reject unsafe requests before a patch is run in the sandbox."""
+        paths = list(request.affected_paths or [])
+        if request.diff:
+            paths.extend(extract_paths_from_diff(request.diff))
+        paths = list(dict.fromkeys(paths))
+        tier = self.classify_tier(
+            action_type=request.action_type,
+            affected_paths=paths,
+            diff=request.diff,
+            explicit_tier=request.risk_tier,
+        )
+
+        if self.is_kill_switch_active():
+            return PolicyEvaluation(
+                decision=GateDecision.REJECTED,
+                risk_tier=tier,
+                reason=self._kill_switch_reason or "Global kill switch is active: all remediation actions halted",
+                allowed=False,
+                requires_approval=False,
+                violations=["KILL_SWITCH_ACTIVE"],
+                incident_id=request.incident_id,
+            )
+
+        if tier != RiskTier.T0:
+            violations = self.validate_paths_and_service(request.target_service, paths, tier=tier)
+            if violations:
+                return PolicyEvaluation(
+                    decision=GateDecision.REJECTED,
+                    risk_tier=tier,
+                    reason=f"Safety policy violation: {'; '.join(violations)}",
+                    allowed=False,
+                    requires_approval=False,
+                    violations=violations,
+                    incident_id=request.incident_id,
+                )
+            rate_allowed, elapsed = self.check_rate_limit(request.incident_id, now=now)
+            if not rate_allowed:
+                return PolicyEvaluation(
+                    decision=GateDecision.REJECTED,
+                    risk_tier=tier,
+                    reason=(
+                        "Rate limit exceeded: one action per incident per 10 minutes (600s). "
+                        f"Last action was {elapsed:.1f}s ago."
+                    ),
+                    allowed=False,
+                    requires_approval=False,
+                    violations=["RATE_LIMIT_COOLDOWN_ACTIVE"],
+                    incident_id=request.incident_id,
+                )
+
+        return None
+
     def evaluate(
         self,
         request: ActionRequest,
@@ -333,50 +440,11 @@ class SafetyGate:
             explicit_tier=request.risk_tier,
         )
 
-        # 3. Check Global Kill Switch
-        if self.is_kill_switch_active():
-            reason = self._kill_switch_reason or "Global kill switch is active: all remediation actions halted"
-            return PolicyEvaluation(
-                decision=GateDecision.REJECTED,
-                risk_tier=tier,
-                reason=reason,
-                allowed=False,
-                requires_approval=False,
-                violations=["KILL_SWITCH_ACTIVE"],
-                incident_id=request.incident_id,
-            )
+        preflight_result = self.preflight(request, now=now)
+        if preflight_result is not None:
+            return preflight_result
 
-        # 4. Check Path & Service Allowlist (for non-T0 actions)
-        if tier != RiskTier.T0:
-            path_violations = self.validate_paths_and_service(request.target_service, paths, tier=tier)
-            if path_violations:
-                return PolicyEvaluation(
-                    decision=GateDecision.REJECTED,
-                    risk_tier=tier,
-                    reason=f"Safety policy violation: {'; '.join(path_violations)}",
-                    allowed=False,
-                    requires_approval=False,
-                    violations=path_violations,
-                    incident_id=request.incident_id,
-                )
-
-        # 5. Check Rate Limiting / Cooldown (for mutating actions: T1, T2, T3)
-        if tier != RiskTier.T0:
-            is_allowed_rate, elapsed = self.check_rate_limit(request.incident_id, now=now)
-            if not is_allowed_rate:
-                reason = (
-                    f"Rate limit exceeded: one action per incident per 10 minutes (600s). "
-                    f"Last action was {elapsed:.1f}s ago."
-                )
-                return PolicyEvaluation(
-                    decision=GateDecision.REJECTED,
-                    risk_tier=tier,
-                    reason=reason,
-                    allowed=False,
-                    requires_approval=False,
-                    violations=["RATE_LIMIT_COOLDOWN_ACTIVE"],
-                    incident_id=request.incident_id,
-                )
+        confidence_label = _format_confidence(request.confidence)
 
         # 6. Evaluate Tier-Specific Policy (Section 6)
         # T0: Read logs, metrics, code, history -> Always automatic
@@ -392,13 +460,13 @@ class SafetyGate:
 
         # T1: Roll back deploy / revert config -> Automatic if confidence >= 0.80
         if tier == RiskTier.T1:
-            if request.confidence >= self.t1_confidence_threshold:
+            if _confidence_points(request.confidence) >= round(self.t1_confidence_threshold * 100):
                 return PolicyEvaluation(
                     decision=GateDecision.AUTOMATIC,
                     risk_tier=RiskTier.T1,
                     reason=(
                         f"T1 {request.action_type} approved automatically: "
-                        f"confidence ({request.confidence:.2f}) >= threshold ({self.t1_confidence_threshold:.2f})"
+                        f"confidence ({confidence_label}) >= threshold ({self.t1_confidence_threshold:.2f})"
                     ),
                     allowed=True,
                     requires_approval=False,
@@ -410,7 +478,7 @@ class SafetyGate:
                     risk_tier=RiskTier.T1,
                     reason=(
                         f"T1 {request.action_type} requires human approval: "
-                        f"confidence ({request.confidence:.2f}) < threshold ({self.t1_confidence_threshold:.2f})"
+                        f"confidence ({confidence_label}) < threshold ({self.t1_confidence_threshold:.2f})"
                     ),
                     allowed=False,
                     requires_approval=True,
@@ -419,6 +487,22 @@ class SafetyGate:
 
         # T2: Code patch -> PR plus sandbox tests plus canary; auto-merge only in demo env at confidence >= 0.85
         if tier == RiskTier.T2:
+            if not request.sandbox_tests_passed or not request.sandbox_repro_passed:
+                missing = []
+                if not request.sandbox_tests_passed:
+                    missing.append("tests")
+                if not request.sandbox_repro_passed:
+                    missing.append("failing-request reproduction")
+                return PolicyEvaluation(
+                    decision=GateDecision.REJECTED,
+                    risk_tier=RiskTier.T2,
+                    reason=f"T2 patch cannot be approved before sandbox { ' and '.join(missing) } pass",
+                    allowed=False,
+                    requires_approval=False,
+                    violations=["SANDBOX_VERIFICATION_REQUIRED"],
+                    incident_id=request.incident_id,
+                )
+
             is_demo = request.environment.lower() == "demo" and self.demo_mode
             if not is_demo:
                 return PolicyEvaluation(
@@ -433,13 +517,16 @@ class SafetyGate:
                     incident_id=request.incident_id,
                 )
 
-            if request.confidence >= self.t2_confidence_threshold:
+            if (
+                _confidence_points(request.confidence)
+                >= round(self.t2_confidence_threshold * 100)
+            ):
                 return PolicyEvaluation(
                     decision=GateDecision.AUTOMATIC,
                     risk_tier=RiskTier.T2,
                     reason=(
                         f"T2 code patch approved automatically in demo environment: "
-                        f"confidence ({request.confidence:.2f}) >= threshold ({self.t2_confidence_threshold:.2f})"
+                        f"evidence support score ({confidence_label}) >= threshold ({self.t2_confidence_threshold:.2f})"
                     ),
                     allowed=True,
                     requires_approval=False,
@@ -451,7 +538,7 @@ class SafetyGate:
                     risk_tier=RiskTier.T2,
                     reason=(
                         f"T2 code patch requires human approval: "
-                        f"confidence ({request.confidence:.2f}) < threshold ({self.t2_confidence_threshold:.2f})"
+                        f"evidence support score ({confidence_label}) < threshold ({self.t2_confidence_threshold:.2f})"
                     ),
                     allowed=False,
                     requires_approval=True,
@@ -481,6 +568,8 @@ class SafetyGate:
         confidence: float = 1.0,
         incident_id: str = "inc_default",
         environment: str = "demo",
+        sandbox_tests_passed: bool = False,
+        sandbox_repro_passed: bool = False,
         now: Optional[float] = None,
     ) -> PolicyEvaluation:
         """Evaluate a FixProposal model against safety policy."""
@@ -492,6 +581,8 @@ class SafetyGate:
             confidence=confidence,
             diff=proposal.diff,
             environment=environment,
+            sandbox_tests_passed=sandbox_tests_passed,
+            sandbox_repro_passed=sandbox_repro_passed,
             rationale=proposal.rationale,
         )
         return self.evaluate(request, now=now)

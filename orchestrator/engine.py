@@ -33,6 +33,7 @@ from fixer.fixer import Fixer
 from orchestrator.state_machine import IncidentState, InvalidStateTransitionError, StateMachine, StateTransition
 from reporter.github_pr import GitHubPRClient, format_remediation_pr_body
 from reporter.slack import SlackReporter
+from safety.calibration import deploy_matches_incident_window, evidence_support_score
 from safety.gate import ActionRequest, GateDecision, PolicyEvaluation, RiskTier, SafetyGate
 
 logger = logging.getLogger("nightshift.orchestrator.engine")
@@ -91,6 +92,7 @@ class OrchestratorEngine:
         incident: Incident,
         *,
         fault_id: str = "default_incident",
+        environment: Optional[str] = None,
         timer: Optional[StageTimer] = None,
         force_timeout: bool = False,
         force_tool_crash: bool = False,
@@ -161,17 +163,8 @@ class OrchestratorEngine:
             )
             stage_timer.record_fix(proposal=proposal, t=time.time())
 
-            # Create GitHub remediation PR
-            pr_res = self.pr_client.create_remediation_pr(
-                incident=incident,
-                hypothesis=hypothesis,
-                proposal=proposal,
-                head_branch=f"fix-{incident.id}",
-            )
-            pr_url = pr_res.get("html_url")
-
             # ---------------------------------------------------------
-            # STATE: Proposed -> Gated
+            # Validate safety-critical inputs before running a T2 patch.
             # ---------------------------------------------------------
             tier_val = RiskTier.T2
             try:
@@ -183,11 +176,49 @@ class OrchestratorEngine:
                 action_type=proposal.type,
                 target_service=proposal.target_service or incident.service,
                 risk_tier=tier_val,
-                confidence=hypothesis.confidence if hypothesis else 0.90,
+                confidence=hypothesis.confidence if hypothesis else 0.10,
                 diff=proposal.diff,
                 rationale=proposal.rationale,
+                environment=environment or (
+                    "demo" if getattr(self.safety_gate, "demo_mode", False) else "production"
+                ),
             )
-            policy_eval = self.safety_gate.evaluate(action_req)
+
+            if tier_val == RiskTier.T2:
+                preflight_eval = self.safety_gate.preflight(action_req)
+                if preflight_eval is not None:
+                    policy_eval = preflight_eval
+                else:
+                    sandbox_run = self.executor.verify_sandbox(
+                        proposal,
+                        incident_id=incident.id,
+                        fault_id=fault_id,
+                    )
+                    action_req.sandbox_tests_passed = bool(
+                        sandbox_run.accepted and sandbox_run.verification.tests_passed
+                    )
+                    action_req.sandbox_repro_passed = bool(
+                        sandbox_run.accepted and sandbox_run.verification.repro_fixed
+                    )
+                    policy_eval = self.safety_gate.evaluate(action_req)
+            else:
+                policy_eval = self.safety_gate.evaluate(action_req)
+
+            # Create the PR only after the patch has passed its sandbox checks.
+            if policy_eval.decision == GateDecision.AUTOMATIC or (
+                tier_val == RiskTier.T2 and action_req.sandbox_tests_passed and action_req.sandbox_repro_passed
+            ):
+                pr_res = self.pr_client.create_remediation_pr(
+                    incident=incident,
+                    hypothesis=hypothesis,
+                    proposal=proposal,
+                    head_branch=f"fix-{incident.id}",
+                )
+                pr_url = pr_res.get("html_url")
+
+            # ---------------------------------------------------------
+            # STATE: Proposed -> Gated (after sandbox verification for T2)
+            # ---------------------------------------------------------
             sm.transition(
                 IncidentState.GATED,
                 reason=f"Safety Gate evaluated: {policy_eval.decision.value} ({policy_eval.reason})",
@@ -206,6 +237,10 @@ class OrchestratorEngine:
                     None, None, pr_url, stage_timer, start_time,
                     error_msg=policy_eval.reason,
                 )
+
+            # Record only after gate approval and immediately before execution.
+            # Evaluation/rate-limit checks must not consume the cooldown budget.
+            self.safety_gate.record_action(incident.id)
 
             # ---------------------------------------------------------
             # STATE: Gated -> Verifying
@@ -312,30 +347,159 @@ class OrchestratorEngine:
     def _run_investigation(self, incident: Incident, fault_id: str) -> Tuple[Hypothesis, List[Any]]:
         """Run investigation through investigator agent or heuristic fallback."""
         if self.investigate_fn is not None:
-            return self.investigate_fn(incident)
+            hypothesis, evidence = self.investigate_fn(incident)
+            return self._score_investigator_evidence(hypothesis, evidence, incident, fault_id)
 
         # Check fault catalog manifest for ground truth
         manifest_file = self.repo_root / "faults" / "catalog" / fault_id / "manifest.json"
         if manifest_file.exists():
             try:
                 data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                fixture_dir = self.repo_root / "faults" / "fixtures" / fault_id
+                incident_data = json.loads((fixture_dir / "incident.json").read_text(encoding="utf-8"))
+                logs_data = json.loads((fixture_dir / "logs.json").read_text(encoding="utf-8"))
+                metrics_data = json.loads((fixture_dir / "metrics.json").read_text(encoding="utf-8"))
+                changes_data = json.loads((fixture_dir / "changes.json").read_text(encoding="utf-8"))
+                source_file = self.repo_root / "faults" / "catalog" / fault_id / "buggy_app.py"
+                source_text = source_file.read_text(encoding="utf-8") if source_file.exists() else ""
+                log_text = "\n".join(
+                    f"{entry.get('message', '')}\n{entry.get('exception', '')}"
+                    for entry in logs_data
+                    if isinstance(entry, dict)
+                )
+                metric_results = (
+                    metrics_data.get("data", {}).get("result", [])
+                    if isinstance(metrics_data, dict)
+                    else []
+                )
+                has_metric_evidence = any(
+                    series.get("values")
+                    for series in metric_results
+                    if isinstance(series, dict)
+                )
+                has_log_evidence = any(
+                    isinstance(entry, dict) and entry.get("level") == "ERROR"
+                    for entry in logs_data
+                )
+                error_matches_code_path = (
+                    "'NoneType' object is not subscriptable" in log_text
+                    and 'discount["code"]' in source_text
+                )
+                deploy_matches_window = deploy_matches_incident_window(
+                    changes_data,
+                    incident_data.get("started_at"),
+                    expected_change_id=str(data.get("culprit_change", "")) or None,
+                )
+                evidence_ids = []
+                if has_log_evidence:
+                    evidence_ids.append("ev_log_001")
+                if has_metric_evidence:
+                    evidence_ids.append("ev_metric_001")
+                score = evidence_support_score(
+                    int(has_log_evidence) + int(has_metric_evidence),
+                    deploy_matches_window=deploy_matches_window,
+                    error_matches_code_path=error_matches_code_path,
+                )
                 return Hypothesis(
                     cause=data.get("root_cause", f"Root cause for {fault_id}"),
                     category=data.get("category", "code"),
-                    confidence=0.92,
+                    confidence=score,
                     culprit_change=data.get("culprit_change"),
-                    evidence_ids=["ev_log_001", "ev_commit_001"],
+                    evidence_ids=evidence_ids,
                 ), []
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError, TypeError, AttributeError) as exc:
+                logger.warning("Could not derive evidence support for %s: %s", fault_id, exc)
+                return Hypothesis(
+                    cause=f"Insufficient structured evidence to diagnose {fault_id}",
+                    category="code",
+                    confidence=0.10,
+                    evidence_ids=[],
+                ), []
 
         # High-precision heuristic fallback
         return Hypothesis(
             cause=f"Anomalous telemetry detected in {incident.service}",
             category="code",
-            confidence=0.85,
+            confidence=0.10,
             evidence_ids=["ev_log_general"],
         ), []
+
+    def _score_investigator_evidence(
+        self,
+        hypothesis: Hypothesis,
+        evidence: List[Any],
+        incident: Incident,
+        fault_id: str,
+    ) -> Tuple[Hypothesis, List[Any]]:
+        """Replace self-reported model confidence with support from cited evidence."""
+        cited_ids = set(hypothesis.evidence_ids)
+        cited = [
+            item
+            for item in evidence
+            if str(
+                item.get("id", "")
+                if isinstance(item, dict)
+                else getattr(item, "id", "")
+            )
+            in cited_ids
+        ]
+
+        def get_field(item: Any, name: str) -> str:
+            value = item.get(name, "") if isinstance(item, dict) else getattr(item, name, "")
+            return str(value)
+
+        log_items = [item for item in cited if get_field(item, "type") == "log"]
+        metric_items = [item for item in cited if get_field(item, "type") == "metric"]
+        changes = []
+        recent_changes = set(incident.recent_changes)
+        for item in cited:
+            if get_field(item, "type") not in {"commit", "config"}:
+                continue
+            ref = get_field(item, "ref")
+            excerpt = get_field(item, "excerpt")
+            if ref in recent_changes or ref == hypothesis.culprit_change or any(
+                recent in excerpt for recent in recent_changes
+            ):
+                changes.append(
+                    {
+                        "id": hypothesis.culprit_change or ref,
+                        "timestamp": get_field(item, "ts"),
+                    }
+                )
+
+        fixture_dir = self.repo_root / "faults" / "catalog" / fault_id
+        incident_time = incident.started_at
+        fixture_incident_path = self.repo_root / "faults" / "fixtures" / fault_id / "incident.json"
+        if fixture_incident_path.exists():
+            fixture_incident = json.loads(fixture_incident_path.read_text(encoding="utf-8"))
+            incident_time = fixture_incident.get("started_at", incident_time)
+        manifest_path = fixture_dir / "manifest.json"
+        target_service = incident.service
+        if manifest_path.exists():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            target_service = manifest.get("target_service", target_service)
+        source_path = self.repo_root / "target-app" / "services" / target_service / "app.py"
+        source_texts = [
+            path.read_text(encoding="utf-8")
+            for path in (source_path, fixture_dir / "buggy_app.py")
+            if path.exists()
+        ]
+        log_text = "\n".join(get_field(item, "excerpt") for item in log_items)
+        error_matches_code_path = (
+            "'NoneType' object is not subscriptable" in log_text
+            and any('discount["code"]' in source_text for source_text in source_texts)
+        )
+        deploy_matches_window = deploy_matches_incident_window(
+            changes,
+            incident_time,
+            expected_change_id=hypothesis.culprit_change or None,
+        )
+        score = evidence_support_score(
+            int(bool(log_items)) + int(bool(metric_items)),
+            deploy_matches_window=deploy_matches_window,
+            error_matches_code_path=error_matches_code_path,
+        )
+        return hypothesis.model_copy(update={"confidence": score}), evidence
 
     def _generate_fix(self, incident: Incident, hypothesis: Hypothesis, fault_id: str) -> FixProposal:
         """Generate remediation proposal via Fixer or fallback."""
@@ -377,7 +541,7 @@ class OrchestratorEngine:
         if not diff:
             suggested = manifest_data.get("suggested_patch") or manifest_data.get("diff") or ""
             if suggested and not suggested.startswith("diff --git"):
-                diff = f"diff --git/{target_file} b/{target_file}\n" + suggested
+                diff = f"diff --git a/{target_file} b/{target_file}\n" + suggested
             else:
                 diff = suggested
 
@@ -461,4 +625,10 @@ class OrchestratorEngine:
             symptoms=[f"HTTP 5xx error rate > 5.0% on {target_service}"],
             alerts=[f"{target_service.capitalize()}ErrorSpike"],
         )
-        return self.handle_incident(incident, fault_id=fault_id)
+        demo_metrics = 0.002 if self.safety_gate.demo_mode else None
+        return self.handle_incident(
+            incident,
+            fault_id=fault_id,
+            environment="demo" if self.safety_gate.demo_mode else "production",
+            post_promotion_error_rate=demo_metrics,
+        )

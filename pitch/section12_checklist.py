@@ -1,7 +1,7 @@
 """Day 12 Task B3 — Submission Materials Check Against Section 12.
 
 Programmatically verifies all 14 items in Section 12 of
-`AI On-Call Engineer Architecture and 12-Day Execution Plan.md` and writes
+`docs/ARCHITECTURE.md` and writes
 the ticked checklist to `pitch/section12_checklist.md`.
 
 Owner: Person B (Brain & Trust)

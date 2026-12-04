@@ -48,7 +48,17 @@ switch ($Target) {
         if (-not $Fault) {
             Write-Error "Please specify -Fault <id>, e.g.: .\make.ps1 demo -Fault 1"
         }
-        python run.py demo --fault $Fault
+        $PreviousDemoMode = $env:NIGHTSHIFT_DEMO_MODE
+        try {
+            $env:NIGHTSHIFT_DEMO_MODE = "true"
+            python run.py demo --fault $Fault
+        } finally {
+            if ($null -eq $PreviousDemoMode) {
+                Remove-Item Env:\NIGHTSHIFT_DEMO_MODE -ErrorAction SilentlyContinue
+            } else {
+                $env:NIGHTSHIFT_DEMO_MODE = $PreviousDemoMode
+            }
+        }
     }
     "reset" {
         python run.py reset

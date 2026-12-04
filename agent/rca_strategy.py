@@ -32,7 +32,10 @@ _V3_EXTRA = """
    (logs, diff or file) before you submit.
 6. Confidence guide: 0.85+ only when a change AND matching log evidence agree; 0.5-0.8 when one is
    missing; below 0.4 for guesses. Give a different alternative as hypothesis 2 and 3.
-7. Stop as soon as you have strong evidence; do not use more tool calls than needed."""
+7. Stop as soon as you have strong evidence; do not use more tool calls than needed.
+Copy the exact exception type and message verbatim from the logs.
+Use the correct terms for the runtime involved; for Python use `None`, never `null` or "null pointer".
+If a change/deployment event is among the evidence, include its version and commit ID exactly as given."""
 
 PROMPTS = {"v1": _BASE, "v2": _BASE + _V2_EXTRA, "v3": _BASE + _V2_EXTRA + _V3_EXTRA}
 

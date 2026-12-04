@@ -5,7 +5,7 @@ import json, unittest
 
 from agent.bundle_client import BundleClient
 from agent.rca import (SUBMIT_SCHEMA, ScriptedLLM, ToolRouter, EvidenceStore, investigate,
-                       validate_hypotheses)
+                       validate_hypotheses, validate_rca_details, _llm_loop)
 from agent.rca_evaluator import evaluate, load_truths
 from agent.synthetic_bundles import all_bundles, build_bundle
 
@@ -67,10 +67,93 @@ class RcaTests(unittest.TestCase):
         self.assertAlmostEqual(h1["confidence"], 0.45)
         self.assertIn("guess", h2["flags"])
         self.assertLessEqual(h2["confidence"], 0.3)
-        self.assertEqual(out["llm_steps"], 1)
+        self.assertEqual(out["llm_steps"], 2)
         self.assertFalse(out["fallback_used"])
         self.assertGreater(out["usage"]["input_tokens"], 0)
         self.assertEqual(out["prompt_version"], "v3")
+
+    def test_missing_version_triggers_exactly_one_retry_and_marks_incomplete(self):
+        class Minimal:
+            pass
+        store = EvidenceStore()
+        store.add("deploy", "c0ffee14a", "v1.0.1 commit c0ffee14a")
+        store.add("log", "orders", "TypeError: 'NoneType' object is not subscriptable")
+        router = ToolRouter(Minimal(), store)
+        ctx = {"changes": [], "service_map": None, "clusters": [], "suspects": []}
+        incident = {"id": "inc", "service": "orders", "runtime": "python"}
+        first = submit([{
+            "cause": "Deployment introduced a query problem",
+            "category": "cross_service",
+            "culprit_service": "payments",
+            "confidence": 0.8,
+            "evidence_ids": ["E1", "E2"],
+        }])
+        llm = ScriptedLLM([first, first])
+        raw, _, _, missing = _llm_loop(
+            incident, ctx, router, llm, "test system", 15
+        )
+        self.assertEqual(llm.i, 2)
+        self.assertTrue(missing)
+        self.assertTrue(raw)
+
+    def test_missing_exact_error_triggers_exactly_one_retry(self):
+        class Minimal:
+            pass
+        store = EvidenceStore()
+        store.add("deploy", "c0ffee14a", "v1.0.1 commit c0ffee14a")
+        store.add("log", "orders", "TypeError: 'NoneType' object is not subscriptable")
+        router = ToolRouter(Minimal(), store)
+        ctx = {"changes": [], "service_map": None, "clusters": [], "suspects": []}
+        incident = {"id": "inc", "service": "orders", "runtime": "python"}
+        first = submit([{
+            "cause": "An error occurred",
+            "category": "code_bug",
+            "culprit_service": "orders",
+            "confidence": 0.8,
+            "evidence_ids": ["E1", "E2"],
+        }])
+        llm = ScriptedLLM([first, first])
+        raw, _, _, missing = _llm_loop(
+            incident, ctx, router, llm, "test system", 15
+        )
+        self.assertEqual(llm.i, 2)
+        self.assertTrue(missing)
+        self.assertTrue(raw)
+
+    def test_compliant_rca_triggers_no_retry(self):
+        class Minimal:
+            pass
+        store = EvidenceStore()
+        store.add("log", "orders", "TypeError: 'NoneType' object is not subscriptable")
+        store.add("deploy", "dep_v1.0.1_c0ffee14a", "v1.0.1 commit c0ffee14a")
+        raw = [{
+            "cause": "v1.0.1 commit c0ffee14a caused TypeError: 'NoneType' object is not subscriptable",
+            "evidence_ids": ["E1", "E2"],
+        }]
+        missing, _ = validate_rca_details(raw, store, {"runtime": "python"})
+        self.assertEqual(missing, [])
+        router = ToolRouter(Minimal(), store)
+        ctx = {"changes": [], "service_map": None, "clusters": [], "suspects": []}
+        llm = ScriptedLLM([submit([{
+            "cause": raw[0]["cause"],
+            "category": "code_bug",
+            "culprit_service": "orders",
+            "confidence": 0.8,
+            "evidence_ids": ["E1", "E2"],
+        }])])
+        _, _, _, missing_after = _llm_loop(
+            {"id": "inc", "service": "orders", "runtime": "python"},
+            ctx, router, llm, "test system", 15,
+        )
+        self.assertEqual(llm.i, 1)
+        self.assertEqual(missing_after, [])
+
+    def test_null_wording_is_flagged_for_python(self):
+        store = EvidenceStore()
+        store.add("log", "orders", "TypeError: 'NoneType' object is not subscriptable")
+        raw = [{"cause": "A null pointer dereference in Python", "evidence_ids": ["E1"]}]
+        missing, _ = validate_rca_details(raw, store, {"runtime": "python"})
+        self.assertTrue(any("None" in item for item in missing))
 
     def test_llm_without_tool_use_gets_nudged_once(self):
         llm = ScriptedLLM([
@@ -97,7 +180,9 @@ class RcaTests(unittest.TestCase):
         llm = ScriptedLLM([tool("git_diff", commit="abc"), submit([
             {"cause": "orders flag", "category": "code_bug", "culprit_service": "orders", "confidence": 0.8, "evidence_ids": ["E2"]}])])
         out = investigate(b["incident"], Broken(b), llm=llm)
-        self.assertIn("RuntimeError", out["tool_calls"][-1]["error"])
+        git_diff_calls = [call for call in out["tool_calls"] if call["tool"] == "git_diff"]
+        self.assertTrue(git_diff_calls)
+        self.assertIn("RuntimeError", git_diff_calls[-1]["error"])
         self.assertEqual(out["hypotheses"][0]["culprit_service"], "orders")
 
     def test_unavailable_tool_and_past_incidents_default(self):

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
@@ -127,9 +128,13 @@ class ToolRouter:
             items = result.get("changes", result) if isinstance(result, dict) else result
             items = [dict(c) for c in items if isinstance(c, dict)]
             for c in items:
+                change_id = c.get("id", c.get("change_id", "change"))
+                version = c.get("version", c.get("meta", {}).get("version") if isinstance(c.get("meta"), dict) else "")
                 c["evidence_id"] = self.store.add(
                     "config" if c.get("type") == "config" else "deploy",
-                    c.get("id", "change"), f"{c.get('type')} {c.get('service')}: {c.get('message')} meta={c.get('meta')}",
+                    change_id,
+                    f"id={change_id} version={version} {c.get('type')} {c.get('service')}: "
+                    f"{c.get('message')} meta={c.get('meta')}",
                     to_epoch(c.get("ts")))
             return self._fit({"changes": items})
         if name == "query_logs":
@@ -261,6 +266,57 @@ def heuristic_hypotheses(incident: dict, ctx: dict, store: EvidenceStore) -> lis
     return out
 
 
+def validate_rca_details(
+    raw: list[dict[str, Any]],
+    store: EvidenceStore,
+    incident: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Validate RCA detail against collected evidence without fabricating text."""
+    missing: list[str] = []
+    text = "\n".join(str(h.get("cause", "")) for h in raw or [] if isinstance(h, dict))
+    known = store.ids()
+    valid_ids = {
+        str(evidence_id)
+        for h in raw or []
+        if isinstance(h, dict)
+        for evidence_id in h.get("evidence_ids", [])
+        if str(evidence_id) in known
+    }
+    if len(valid_ids) < 2:
+        missing.append("at least two distinct valid evidence IDs")
+
+    change_evidence = [
+        item for item in store.items
+        if item.type in ("commit", "deploy", "config")
+    ]
+    for item in change_evidence:
+        change_text = f"{item.ref} {item.excerpt}"
+        versions = re.findall(r"\bv\d+(?:\.\d+)+\b", change_text)
+        for version in versions:
+            if version not in text:
+                missing.append(f"deployment version {version}")
+        commit_ids = set(re.findall(r"\b[0-9a-fA-F]{7,40}\b", change_text))
+        for commit_id in sorted(commit_ids):
+            if len(commit_id) >= 7 and commit_id not in text:
+                missing.append(f"commit ID {commit_id}")
+
+    log_evidence = [item for item in store.items if item.type == "log"]
+    for item in log_evidence:
+        error_matches = re.findall(
+            r"\b[A-Za-z][A-Za-z]*(?:Error|Exception): [^;\n]+",
+            item.excerpt,
+        )
+        for error_text in error_matches:
+            error_text = error_text.strip()
+            if error_text and error_text not in text:
+                missing.append(f"exact error text {error_text}")
+
+    if incident and str(incident.get("runtime", "")).lower() in ("python", "py"):
+        if re.search(r"\b(?:null|nullptr|null pointer)\b", text, re.IGNORECASE):
+            missing.append("Python wording must use None instead of null/null pointer")
+    return list(dict.fromkeys(missing)), change_evidence and ["incomplete_rca"] or []
+
+
 def validate_hypotheses(raw: list[dict[str, Any]], store: EvidenceStore) -> list[dict[str, Any]]:
     known = store.ids()
     out = []
@@ -295,10 +351,12 @@ def _initial_message(incident: dict, ctx: dict) -> str:
             + "\n\nInvestigate further if needed, then call submit_hypotheses.")
 
 
-def _llm_loop(incident, ctx, router, llm, system, max_steps) -> tuple[list[dict] | None, dict[str, int], int]:
+def _llm_loop(incident, ctx, router, llm, system, max_steps) -> tuple[list[dict] | None, dict[str, int], int, list[str]]:
     messages: list[dict[str, Any]] = [{"role": "user", "content": _initial_message(incident, ctx)}]
     usage = {"input_tokens": 0, "output_tokens": 0}
     steps, nudged, budget_hit = 0, False, False
+    rca_retries = 0
+    incomplete_missing: list[str] = []
     while True:
         tools = [SUBMIT_SCHEMA] if budget_hit else TOOL_SCHEMAS + [SUBMIT_SCHEMA]
         reply = llm.complete(system, messages, tools)
@@ -308,15 +366,29 @@ def _llm_loop(incident, ctx, router, llm, system, max_steps) -> tuple[list[dict]
         calls = reply.tool_calls
         for tc in calls:
             if tc.name == "submit_hypotheses":
-                return tc.input.get("hypotheses", []), usage, steps
+                hypotheses = tc.input.get("hypotheses", [])
+                missing, _ = validate_rca_details(hypotheses, router.store, incident)
+                if missing and rca_retries == 0:
+                    rca_retries += 1
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Corrective retry: the RCA is missing required evidence details: "
+                            + "; ".join(missing)
+                            + ". Use only the evidence already collected."
+                        ),
+                    })
+                    continue
+                incomplete_missing = missing
+                return hypotheses, usage, steps, incomplete_missing
         if not calls:
             if nudged or budget_hit:
-                return None, usage, steps
+                return None, usage, steps, incomplete_missing
             nudged = True
             messages.append({"role": "user", "content": "Call submit_hypotheses now with your best ranked hypotheses."})
             continue
         if budget_hit:
-            return None, usage, steps  # model ignored the forced submit
+            return None, usage, steps, incomplete_missing  # model ignored the forced submit
         results = []
         for tc in calls:
             steps += 1
@@ -343,9 +415,17 @@ def investigate(
     ctx = prefetch(incident, router, window_s) if use_prefetch else {
         "changes": [], "service_map": ServiceMap([], []), "clusters": [], "suspects": []}
     raw, usage, steps, fallback = None, {"input_tokens": 0, "output_tokens": 0}, 0, False
+    incomplete_missing: list[str] = []
     if llm is not None:
-        raw, usage, steps = _llm_loop(incident, ctx, router, llm, PROMPTS[prompt_version], max_steps)
+        raw, usage, steps, incomplete_missing = _llm_loop(
+            incident, ctx, router, llm, PROMPTS[prompt_version], max_steps
+        )
     hyps = validate_hypotheses(raw or [], store)
+    if incomplete_missing:
+        for hyp in hyps:
+            flags = hyp.setdefault("flags", [])
+            if "incomplete_rca" not in flags:
+                flags.append("incomplete_rca")
     if not hyps:
         fallback = True
         hyps = validate_hypotheses(heuristic_hypotheses(incident, ctx, store), store)
@@ -354,5 +434,9 @@ def investigate(
         "hypotheses": hyps, "evidence": store.to_list(), "tool_calls": router.calls, "llm_steps": steps,
         "usage": usage, "cost_usd": estimate_cost(usage), "fallback_used": fallback,
         "suspects": [{"service": s["service"], "score": s["score"]} for s in ctx["suspects"][:4]],
+        "rca_validation": {
+            "incomplete": bool(incomplete_missing),
+            "missing": incomplete_missing,
+        },
         "seconds": round(time.time() - t0, 3),
     }

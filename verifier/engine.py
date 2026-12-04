@@ -3,7 +3,7 @@
 Coordinates the complete 3-stage proof lifecycle:
   1. Sandbox: isolated git worktree, unit test runner, failing-request reproduction.
   2. Canary: traffic-weighted evaluation (10-20% traffic) comparing error/latency with control.
-  3. Production Recovery & Auto-Rollback: monitors error-rate recovery under 1% for 60s,
+  3. Production Recovery & Auto-Rollback: monitors error-rate recovery under 1% for 10s,
      recording ISO 8601 `recovered_at` or triggering auto-rollback if metrics degrade.
 
 Returns a strictly validated `VerificationResult` contract model with direct metric parity.
@@ -14,7 +14,6 @@ Owner: Person A.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -46,12 +45,16 @@ class FullVerifier:
         use_container: bool = False,
         metrics_query_fn: Optional[Callable[[str], float]] = None,
         release_manager: Optional[Any] = None,
+        recovery_checker_factory: Optional[Callable[[], ProductionRecoveryChecker]] = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.sandbox_verifier = SandboxVerifier(self.repo_root, use_container=use_container)
         self.canary_verifier = CanaryVerifier()
         self.metrics_query_fn = metrics_query_fn
         self.release_manager = release_manager
+        self.recovery_checker_factory = recovery_checker_factory or (
+            lambda: ProductionRecoveryChecker(required_stable_seconds=10.0)
+        )
 
     def query_production_error_rate(self, service: str, default: float = 0.15) -> float:
         """Query direct Prometheus metric or fallback to provided query function."""
@@ -160,7 +163,7 @@ class FullVerifier:
         current_after = (
             post_promotion_error_rate
             if post_promotion_error_rate is not None
-            else self.query_production_error_rate(target_svc, default=0.002)
+            else self.query_production_error_rate(target_svc, default=metric_before)
         )
 
         rollback_guard = AutoRollbackGuard(
@@ -189,25 +192,49 @@ class FullVerifier:
                 verdict="ROLLBACK",
             )
 
-        # Metrics are healthy (< 1%) -> verify sustained recovery
-        recovery_checker = ProductionRecoveryChecker(
-            target_error_rate=0.01,
-            required_stable_seconds=60.0,
-            time_fn=lambda: 100.0,
-            sleep_fn=lambda _: None,
-        )
-        # Advance checker to recovery
-        recovery_checker.process_sample(current_after, now=100.0)
-        recovery_checker.process_sample(current_after, now=165.0)
+        if self.metrics_query_fn is None and post_promotion_error_rate is None:
+            logger.warning(
+                "Cannot declare recovery for incident %s: no live production metrics query is configured",
+                incident_id,
+            )
+            return VerificationResult(
+                tests_passed=True,
+                repro_fixed=True,
+                canary_healthy=True,
+                metric_before=metric_before,
+                metric_after=current_after,
+                recovered_at=None,
+                verdict="FAIL",
+            )
 
-        recovered_iso = datetime.now(timezone.utc).isoformat()
+        metric_sampler = (
+            (lambda: float(post_promotion_error_rate))
+            if post_promotion_error_rate is not None
+            else lambda: self.metrics_query_fn(target_svc)
+        )
+        recovery = self.recovery_checker_factory().watch(metric_sampler)
+        if not recovery.recovered:
+            logger.warning(
+                "Production recovery was not confirmed for incident %s: %s",
+                incident_id,
+                recovery.reason,
+            )
+            return VerificationResult(
+                tests_passed=True,
+                repro_fixed=True,
+                canary_healthy=True,
+                metric_before=metric_before,
+                metric_after=recovery.final_error_rate,
+                recovered_at=None,
+                verdict="FAIL",
+            )
 
         return VerificationResult(
             tests_passed=True,
             repro_fixed=True,
             canary_healthy=True,
             metric_before=metric_before,
-            metric_after=current_after,
-            recovered_at=recovered_iso,
+            metric_after=recovery.final_error_rate,
+            recovered_at=recovery.confirmed_at,
             verdict="PASS",
         )

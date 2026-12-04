@@ -11,7 +11,18 @@ Owner: Person B (Brain & Trust)
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Sequence, Tuple
+
+
+# Integer-point weights used for evidence support. The public float interface
+# remains 0.0-1.0, while all arithmetic and threshold comparisons use points.
+INDEPENDENT_EVIDENCE_POINTS_PER_ITEM = 15
+DEPLOY_WINDOW_MATCH_POINTS = 25
+ERROR_CODE_PATH_MATCH_POINTS = 25
+RCA_VALIDATION_POINTS = 20
+MAX_EVIDENCE_SUPPORT_POINTS = 100
+GATE_THRESHOLD_POINTS = 85
 
 
 DEFAULT_BINS: Tuple[Tuple[str, float, float], ...] = (
@@ -19,6 +30,86 @@ DEFAULT_BINS: Tuple[Tuple[str, float, float], ...] = (
     ("0.5-0.8", 0.5, 0.8),
     ("0.8-1.0", 0.8, 1.01),
 )
+
+
+def evidence_support_score(
+    independent_evidence_count: int,
+    *,
+    deploy_matches_window: bool,
+    error_matches_code_path: bool,
+    rca_validated: bool = True,
+) -> float:
+    """Expose observable RCA support as a float between 0 and 1."""
+    if independent_evidence_count < 0:
+        raise ValueError("independent_evidence_count cannot be negative")
+
+    points = evidence_support_points(
+        independent_evidence_count,
+        deploy_matches_window=deploy_matches_window,
+        error_matches_code_path=error_matches_code_path,
+        rca_validated=rca_validated,
+    )
+    return round(points / 100.0, 2)
+
+
+def evidence_support_points(
+    independent_evidence_count: int,
+    *,
+    deploy_matches_window: bool,
+    error_matches_code_path: bool,
+    rca_validated: bool = True,
+) -> int:
+    """Compute evidence support with integer points and no float drift."""
+    if independent_evidence_count < 0:
+        raise ValueError("independent_evidence_count cannot be negative")
+
+    points = min(independent_evidence_count, 3) * INDEPENDENT_EVIDENCE_POINTS_PER_ITEM
+    if deploy_matches_window:
+        points += DEPLOY_WINDOW_MATCH_POINTS
+    if error_matches_code_path:
+        points += ERROR_CODE_PATH_MATCH_POINTS
+    if rca_validated:
+        points += RCA_VALIDATION_POINTS
+    return min(MAX_EVIDENCE_SUPPORT_POINTS, points)
+
+
+def deploy_matches_incident_window(
+    changes: Sequence[Dict[str, Any]],
+    incident_started_at: Any,
+    *,
+    expected_change_id: str | None = None,
+    window_before_seconds: float = 1800.0,
+    window_after_seconds: float = 120.0,
+) -> bool:
+    """Return whether a deploy timestamp falls within 30 minutes before detection."""
+    def as_timestamp(value: Any) -> float | None:
+        if isinstance(value, (int, float)):
+            return float(value)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+
+    incident_ts = as_timestamp(incident_started_at)
+    if incident_ts is None:
+        return False
+
+    for change in changes:
+        if expected_change_id and str(
+            change.get("id", change.get("change_id", ""))
+        ) != expected_change_id:
+            continue
+        change_ts = as_timestamp(
+            change.get("timestamp", change.get("ts", change.get("date")))
+        )
+        if change_ts is not None and incident_ts - window_before_seconds <= change_ts <= incident_ts + window_after_seconds:
+            return True
+    return False
 
 
 @dataclass

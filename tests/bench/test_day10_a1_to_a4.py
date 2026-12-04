@@ -129,6 +129,8 @@ class TestDay10TasksA1ToA4(unittest.TestCase):
         self.assertIn("make up", sh_text)
         self.assertIn("demo", sh_text)
         self.assertIn("900", sh_text)
+        self.assertIn("NIGHTSHIFT_DEMO_MODE", sh_text)
+        self.assertIn("NIGHTSHIFT_DEMO_MODE", ps1_path.read_text(encoding="utf-8"))
 
         # Run quick verify-only check using the platform-appropriate script
         cmd = (

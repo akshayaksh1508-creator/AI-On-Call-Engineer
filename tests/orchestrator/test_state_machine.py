@@ -39,6 +39,7 @@ from orchestrator.state_machine import (
 from reporter.github_pr import GitHubPRClient
 from reporter.slack import SlackReporter
 from safety.gate import GateDecision, PolicyEvaluation, RiskTier, SafetyGate
+from verifier.sandbox import SandboxRun
 
 
 class TestStateMachineTransitions(unittest.TestCase):
@@ -168,7 +169,7 @@ class TestOrchestratorFailureHandling(unittest.TestCase):
 
     def test_llm_timeout_transitions_to_escalated(self):
         """LLM timeout during RCA must transition state cleanly to Escalated."""
-        engine = OrchestratorEngine()
+        engine = OrchestratorEngine(safety_gate=SafetyGate(demo_mode=True))
         result = engine.handle_incident(self.incident, force_timeout=True)
 
         self.assertFalse(result.success)
@@ -178,7 +179,7 @@ class TestOrchestratorFailureHandling(unittest.TestCase):
 
     def test_tool_crash_transitions_to_escalated(self):
         """Tool crash (e.g. API client crash) must transition cleanly to Escalated."""
-        engine = OrchestratorEngine()
+        engine = OrchestratorEngine(safety_gate=SafetyGate(demo_mode=True))
         result = engine.handle_incident(self.incident, force_tool_crash=True)
 
         self.assertFalse(result.success)
@@ -190,6 +191,13 @@ class TestOrchestratorFailureHandling(unittest.TestCase):
         """Safety Gate policy rejection (e.g., T3 destructive action) must escalate."""
         mock_gate = MagicMock(spec=SafetyGate)
         mock_gate.evaluate.return_value = PolicyEvaluation(
+            decision=GateDecision.HUMAN_APPROVAL_REQUIRED,
+            risk_tier=RiskTier.T3,
+            reason="T3 action requires explicit SRE approval",
+            allowed=False,
+            requires_approval=True,
+        )
+        mock_gate.preflight.return_value = PolicyEvaluation(
             decision=GateDecision.HUMAN_APPROVAL_REQUIRED,
             risk_tier=RiskTier.T3,
             reason="T3 action requires explicit SRE approval",
@@ -208,8 +216,12 @@ class TestOrchestratorFailureHandling(unittest.TestCase):
 
     def test_verifier_crash_transitions_to_escalated(self):
         """Verifier runtime execution crash must transition cleanly to Escalated."""
-        engine = OrchestratorEngine()
-        result = engine.handle_incident(self.incident, force_verifier_crash=True)
+        engine = OrchestratorEngine(safety_gate=SafetyGate(demo_mode=True))
+        result = engine.handle_incident(
+            self.incident,
+            fault_id="fault_001_bad_deploy",
+            force_verifier_crash=True,
+        )
 
         self.assertFalse(result.success)
         self.assertEqual(result.final_state, IncidentState.ESCALATED)
@@ -217,7 +229,7 @@ class TestOrchestratorFailureHandling(unittest.TestCase):
 
     def test_verifier_post_promotion_degradation_triggers_rollback(self):
         """Post-promotion metric degradation triggers auto-rollback and transitions to RolledBack."""
-        engine = OrchestratorEngine()
+        engine = OrchestratorEngine(safety_gate=SafetyGate(demo_mode=True))
         result = engine.handle_incident(
             self.incident,
             fault_id="fault_001_bad_deploy",
@@ -230,7 +242,7 @@ class TestOrchestratorFailureHandling(unittest.TestCase):
 
     def test_verifier_canary_failure_transitions_to_escalated(self):
         """Unhealthy canary halts pipeline before promotion and transitions to Escalated."""
-        engine = OrchestratorEngine()
+        engine = OrchestratorEngine(safety_gate=SafetyGate(demo_mode=True))
         result = engine.handle_incident(
             self.incident,
             fault_id="fault_001_bad_deploy",
@@ -260,9 +272,61 @@ class TestReporterStubAndDeduplication(unittest.TestCase):
 
         mock_slack.send_state_change.side_effect = capture_state_change
 
-        engine = OrchestratorEngine(reporter=mock_slack)
+        sandbox_result = SandboxRun(
+            verification=VerificationResult(
+                tests_passed=True,
+                repro_fixed=True,
+                canary_healthy=False,
+                metric_before=0.20,
+                metric_after=0.20,
+                verdict="PASS",
+            ),
+            accepted=True,
+            error=None,
+            reproduction_failed_before=True,
+            unit_test_output="OK",
+            reproduction_output="PASS",
+        )
+        execution_order = []
+        mock_executor = MagicMock(spec=ActionExecutor)
+
+        def verify_sandbox(*_args, **_kwargs):
+            execution_order.append("sandbox")
+            return sandbox_result
+
+        mock_executor.verify_sandbox.side_effect = verify_sandbox
+        mock_executor.execute.return_value = ExecutionResult(
+            success=True,
+            action_type="patch",
+            risk_tier="T2",
+            service="orders",
+            stages_executed=["sandbox", "canary", "promote"],
+            verification=VerificationResult(
+                tests_passed=True,
+                repro_fixed=True,
+                canary_healthy=True,
+                metric_before=0.20,
+                metric_after=0.002,
+                recovered_at="2026-11-24T12:00:10+00:00",
+                verdict="PASS",
+            ),
+        )
+        gate = SafetyGate(demo_mode=True)
+        original_evaluate = gate.evaluate
+
+        def evaluate_after_sandbox(request, now=None):
+            execution_order.append("gate")
+            return original_evaluate(request, now=now)
+
+        gate.evaluate = evaluate_after_sandbox
+        engine = OrchestratorEngine(
+            reporter=mock_slack,
+            safety_gate=gate,
+            executor=mock_executor,
+        )
 
         for run_idx in range(1, 4):
+            execution_order.clear()
             dispatched_messages.clear()
             incident = Incident(
                 id=f"inc_run_{run_idx}",
@@ -275,6 +339,7 @@ class TestReporterStubAndDeduplication(unittest.TestCase):
             result = engine.handle_incident(incident, fault_id="fault_001_bad_deploy")
             self.assertTrue(result.success, f"Run {run_idx} failed: {result.error_message}")
             self.assertEqual(result.final_state, IncidentState.RESOLVED)
+            self.assertEqual(execution_order, ["sandbox", "gate"])
 
             # Criterion 1: Expected ordered sequence of state changes
             expected_transitions = [

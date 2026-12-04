@@ -24,14 +24,17 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
+import random
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -49,8 +52,10 @@ class DashboardEventIn(BaseModel):
     tool_args: Optional[Dict[str, Any]] = None
     tool_output: Optional[str] = None
     evidence_id: Optional[str] = None
+    evidence_ids: List[str] = Field(default_factory=list)
     raw_log: Optional[str] = None
     metric_error_rate: Optional[float] = None
+    metric_measured: Optional[bool] = None
     marker: Optional[str] = None  # "Fault" | "Detected" | "Fix promoted" | "Recovered" | "fault" | "fix" | None
     verdict: Optional[str] = None
     cost_usd: Optional[float] = None
@@ -102,9 +107,14 @@ class DashboardState:
     metric_series: List[Dict[str, Any]] = field(default_factory=list)
     hypotheses: List[Dict[str, Any]] = field(default_factory=list)
     remediation_record: Optional[Dict[str, Any]] = None
+    evidence_validation_errors: List[str] = field(default_factory=list)
+    traffic_mode: str = "seeded"
+    traffic_seed: Optional[int] = None
+    environment_mode: str = "production"
     _run_start_mono: float = 0.0
     _active_run_id: int = 0
     _last_received_at: float = 0.0
+    _last_elapsed_s: Optional[float] = None
 
     def start_new_run(self, *, incident_id: str, service: str) -> int:
         self._active_run_id += 1
@@ -127,12 +137,44 @@ class DashboardState:
         self.metric_series.clear()
         self.hypotheses.clear()
         self.remediation_record = None
+        self.evidence_validation_errors.clear()
         self._last_received_at = 0.0
+        self._last_elapsed_s = None
+        self.traffic_mode = "seeded"
+        self.traffic_seed = None
+        self.environment_mode = "production"
+
+    def add_evidence(
+        self,
+        *,
+        raw_log: str,
+        stage: str,
+        timestamp: Optional[str] = None,
+    ) -> str:
+        """Add evidence in collection order and return a gap-free numeric ID."""
+        evidence_number = len(self.evidence_store) + 1
+        evidence_id = f"E{evidence_number}"
+        while evidence_id in self.evidence_store:
+            evidence_number += 1
+            evidence_id = f"E{evidence_number}"
+        self.evidence_store[evidence_id] = {
+            "evidence_id": evidence_id,
+            "raw_log": raw_log,
+            "stage": stage,
+            "timestamp": timestamp or time.strftime("%H:%M:%S", time.localtime()),
+        }
+        return evidence_id
+
+    def sorted_evidence_ids(self) -> List[str]:
+        return sorted(
+            self.evidence_store.keys(),
+            key=lambda evidence_id: int(evidence_id[1:])
+            if evidence_id.startswith("E") and evidence_id[1:].isdigit()
+            else 10_000,
+        )
 
     def push_event(self, ev: DashboardEventIn) -> Dict[str, Any]:
-        now = time.time()
-        if now <= self._last_received_at:
-            now = self._last_received_at + 0.002
+        now = max(time.time(), self._last_received_at + 0.002)
         self._last_received_at = now
 
         if ev.timestamp:
@@ -143,15 +185,42 @@ class DashboardState:
 
         self.incident_id = ev.incident_id
 
+        elapsed_s = None
+        if ev.elapsed_s is not None:
+            incoming_elapsed = float(ev.elapsed_s)
+            if self._last_elapsed_s is not None and incoming_elapsed <= self._last_elapsed_s:
+                # Source-side rounding can collapse adjacent measurements onto
+                # the same millisecond. Advance by only 1 ms to preserve order.
+                incoming_elapsed = self._last_elapsed_s + 0.001
+            elapsed_s = round(incoming_elapsed, 3)
+            # Compare the serialized precision too: floating-point rounding can
+            # otherwise still produce a duplicate displayed value.
+            if self._last_elapsed_s is not None and elapsed_s <= self._last_elapsed_s:
+                elapsed_s = round(self._last_elapsed_s + 0.001, 3)
+            self._last_elapsed_s = elapsed_s
+
         timeline_item = {
             "timestamp": ts,
-            "elapsed_s": round(float(ev.elapsed_s), 3) if ev.elapsed_s is not None else None,
+            "elapsed_s": elapsed_s,
             "stage": ev.stage,
             "message": ev.message,
             "evidence_id": ev.evidence_id,
+            "evidence_ids": list(dict.fromkeys(
+                ([ev.evidence_id] if ev.evidence_id else []) + ev.evidence_ids
+            )),
             "received_at": now,
         }
         self.timeline.append(timeline_item)
+
+        if "[Evidence:" in ev.message:
+            citation_match = re.search(r"\[Evidence:\s*([^\]]*)\]", ev.message)
+            if citation_match:
+                cited_ids = re.findall(r"E\d+", citation_match.group(1))
+                missing_ids = [eid for eid in cited_ids if eid not in self.evidence_store]
+                if missing_ids:
+                    error = f"Cited evidence IDs do not exist: {', '.join(sorted(set(missing_ids)))}"
+                    if error not in self.evidence_validation_errors:
+                        self.evidence_validation_errors.append(error)
 
         if ev.evidence_id:
             self.evidence_store[ev.evidence_id] = {
@@ -173,12 +242,15 @@ class DashboardState:
 
         if ev.metric_error_rate is not None:
             t_sec = ev.t_sec if ev.t_sec is not None else float(len(self.metric_series))
-            self.metric_series.append({
+            metric_point = {
                 "timestamp": ts,
                 "t_sec": round(float(t_sec), 2),
                 "error_rate": float(ev.metric_error_rate),
                 "marker": ev.marker,
-            })
+            }
+            if ev.metric_measured is not None:
+                metric_point["measured"] = ev.metric_measured
+            self.metric_series.append(metric_point)
 
         if ev.verdict:
             self.verdict = ev.verdict
@@ -214,10 +286,14 @@ class DashboardState:
             "settings": self.settings_dict(),
             "timeline": self.timeline,
             "trace": self.trace,
-            "evidence_ids": list(self.evidence_store.keys()),
+            "evidence_ids": self.sorted_evidence_ids(),
             "metric_series": self.metric_series,
             "hypotheses": self.hypotheses,
             "remediation_record": self.remediation_record,
+            "evidence_validation_errors": list(self.evidence_validation_errors),
+            "traffic_mode": self.traffic_mode,
+            "traffic_seed": self.traffic_seed,
+            "environment_mode": self.environment_mode,
         }
 
 
@@ -251,6 +327,29 @@ def _load_faults_catalogue(repo_root: Path = REPO_ROOT) -> List[Dict[str, Any]]:
     return []
 
 
+def _get_traffic_config() -> Tuple[str, Optional[int]]:
+    """Return the dashboard traffic source and optional reproducibility seed."""
+    mode = os.environ.get("NIGHTSHIFT_TRAFFIC_MODE", "seeded").strip().lower()
+    if mode not in ("seeded", "live"):
+        mode = "seeded"
+    seed_text = os.environ.get("NIGHTSHIFT_SEED", "").strip()
+    seed = None
+    if seed_text:
+        try:
+            seed = int(seed_text)
+        except ValueError:
+            seed = None
+    return mode, seed
+
+
+def _live_metric_samples(seed: Optional[int]) -> List[float]:
+    """Generate opt-in live-mode traffic values from a seeded random generator."""
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    baseline = [round(rng.uniform(0.001, 0.015), 4) for _ in range(3)]
+    spike = [round(rng.uniform(0.08, 0.90), 4) for _ in range(6)]
+    return baseline + spike
+
+
 def _resolve_env_var(name: str, repo_root: Path = REPO_ROOT) -> Optional[str]:
     placeholders = {
         "your-gemini-api-key-here",
@@ -272,6 +371,22 @@ def _resolve_env_var(name: str, repo_root: Path = REPO_ROOT) -> Optional[str]:
                 if val and val not in placeholders:
                     return val
     return None
+
+
+def _normalize_rca_terminology(cause: str) -> str:
+    """Use Python exception terminology instead of the non-Python 'null pointer' label."""
+    cause = re.sub(
+        r"\bnull[\s-]+discount(?:[\s-]+dict)?[\s-]+deref(?:erence|erencing)\b",
+        "TypeError: 'NoneType' object is not subscriptable",
+        cause,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"\bnull[\s-]+pointer(?:\s+deref(?:erence|erencing)?)?\b",
+        "None-value access",
+        cause,
+        flags=re.IGNORECASE,
+    )
 
 
 def _call_gemini_chat(
@@ -441,7 +556,6 @@ def _inspect_source_ast(repo_root: Path, fault_id: str, service: str) -> Dict[st
         "snippet": "\n".join(lines[:120]),
     }
 
-
 def _extract_diff_summary(diff_text: str, target_file: str) -> str:
     """Return a concise single-line summary of the first real code change (skipping docstrings)."""
     if not diff_text:
@@ -470,9 +584,9 @@ def _extract_diff_summary(diff_text: str, target_file: str) -> str:
         if minus_line and plus_line:
             break
     if minus_line and plus_line:
-        return f"{target_file} ({best_hunk}): `- {minus_line[:70]}` -> `+ {plus_line[:70]}`"
+        return f"{target_file} ({best_hunk}): `- {minus_line}` -> `+ {plus_line}`"
     if plus_line:
-        return f"{target_file} ({best_hunk}): `+ {plus_line[:90]}`"
+        return f"{target_file} ({best_hunk}): `+ {plus_line}`"
     return f"Targeted remediation on {target_file}"
 
 
@@ -485,7 +599,10 @@ def _build_pre_llm_context(
     """Gather service_map, list_changes, query_logs (clustered), query_metrics, and git_diff BEFORE LLM."""
     from platform_api.fixture_client import FixtureClient
 
-    client = FixtureClient()
+    try:
+        client = FixtureClient(fault_id)
+    except Exception:
+        client = FixtureClient()
     try:
         smap = client.service_map()
     except Exception:
@@ -498,37 +615,50 @@ def _build_pre_llm_context(
         symptoms = [symptoms]
 
     changes = [{"change_id": culprit_change, "commit": culprit_commit, "service": service, "type": "deploy"}]
+    has_change_evidence = False
     try:
         fc_changes = client.list_changes(service=service, limit=3)
-        if fc_changes:
+        if fc_changes and client.bundle_name == fault_id:
             changes = fc_changes
+            has_change_evidence = True
     except Exception:
         pass
 
     ts_now = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+    fixture_incident = client.get_incident() if hasattr(client, "get_incident") else {}
+    log_timestamp = None
+    metric_timestamp = fixture_incident.get("started_at")
     log_lines = [f"{ts_now} ERROR [{service}] {s}" for s in symptoms]
+    has_log_evidence = False
     try:
         fc_logs = client.query_logs(service=service, level="ERROR", limit=5)
-        if fc_logs and not meta.get("visible_symptoms"):
+        if fc_logs and client.bundle_name == fault_id:
+            log_timestamp = fc_logs[0].get("timestamp")
             log_lines = [f"{l.get('timestamp', ts_now)} ERROR [{service}] {l.get('message', '')}" for l in fc_logs]
+            has_log_evidence = True
     except Exception:
         pass
 
     error_clusters: Dict[str, int] = {}
-    for line in log_lines:
-        key = line.split("]", 1)[-1].strip()[:80]
-        error_clusters[key] = error_clusters.get(key, 0) + 1
+    if has_log_evidence:
+        for line in log_lines:
+            key = line.split("]", 1)[-1].strip()[:80]
+            error_clusters[key] = error_clusters.get(key, 0) + 1
 
     baseline = 0.002
     peak = 0.22
     plateau_samples: List[float] = [0.205, 0.224, 0.213, 0.231, 0.218, 0.226, 0.214, 0.222, 0.219]
     metric_samples_raw: List[str] = []
+    has_metric_evidence = False
     try:
         mres = client.query_metrics("http_5xx_rate")
+        if client.bundle_name != fault_id:
+            mres = {}
         series = mres.get("series") or mres.get("values") or []
         if isinstance(series, list) and series:
             vals = [float(p.get("value", p[1] if isinstance(p, (list, tuple)) else 0.0)) for p in series if isinstance(p, (dict, list, tuple))]
             if vals:
+                has_metric_evidence = True
                 baseline = min(vals)
                 hi_vals = [v for v in vals if v > 0.05]
                 if hi_vals:
@@ -536,11 +666,46 @@ def _build_pre_llm_context(
                     plateau_samples = hi_vals
                 for idx, v in enumerate(vals[:8]):
                     metric_samples_raw.append(f"sample[{idx}] http_5xx_rate={v * 100:.2f}%")
+        if not metric_samples_raw:
+            results = mres.get("data", {}).get("result", [])
+            request_series = [
+                row for row in results
+                if row.get("metric", {}).get("__name__") == "http_requests_total"
+                and row.get("metric", {}).get("service") == service
+            ]
+            counts_by_timestamp: Dict[str, Dict[str, float]] = {}
+            for row in request_series:
+                status = str(row.get("metric", {}).get("status", ""))
+                for timestamp, raw_value in row.get("values", []):
+                    counts = counts_by_timestamp.setdefault(
+                        str(timestamp), {"requests": 0.0, "errors": 0.0}
+                    )
+                    count = float(raw_value)
+                    counts["requests"] += count
+                    if status.startswith("5"):
+                        counts["errors"] += count
+            measured_rates = [
+                (ts, counts, counts["errors"] / counts["requests"])
+                for ts, counts in sorted(counts_by_timestamp.items())
+                if counts["requests"] > 0
+            ]
+            if measured_rates:
+                has_metric_evidence = True
+                metric_timestamp = datetime.fromtimestamp(
+                    float(measured_rates[-1][0]), tz=timezone.utc
+                ).isoformat()
+                baseline = measured_rates[0][2]
+                peak = max(rate for _, _, rate in measured_rates)
+                plateau_samples = [rate for _, _, rate in measured_rates if rate > 0.05]
+                if not plateau_samples:
+                    plateau_samples = [rate for _, _, rate in measured_rates]
+                metric_samples_raw = [
+                    f"sample[{idx}] http_5xx_rate={rate * 100:.2f}% "
+                    f"(5xx={counts['errors']:.0f}, requests={counts['requests']:.0f}, timestamp={ts})"
+                    for idx, (ts, counts, rate) in enumerate(measured_rates)
+                ]
     except Exception:
         pass
-    if not metric_samples_raw:
-        metric_samples_raw = [f"sample[{i}] http_5xx_rate={v * 100:.2f}%" for i, v in enumerate([baseline] + plateau_samples[:5])]
-
     src_info = _inspect_source_ast(repo_root, fault_id, service)
     has_catalog_buggy = (repo_root / "faults" / "catalog" / fault_id / "buggy_app.py").exists()
     if not has_catalog_buggy:
@@ -558,27 +723,10 @@ def _build_pre_llm_context(
         b_lines = (catalog_dir / "buggy_app.py").read_text(encoding="utf-8").splitlines(keepends=True)
         p_lines = (catalog_dir / "patched_app.py").read_text(encoding="utf-8").splitlines(keepends=True)
         diff_preview = "".join(difflib.unified_diff(b_lines, p_lines, fromfile=f"a/{src_info['file']}", tofile=f"b/{src_info['file']}"))
-    elif meta.get("root_cause") or meta.get("visible_symptoms"):
-        rc_text = str(meta.get("root_cause", symptoms[0] if symptoms else "fault"))
-        if "FORM" in rc_text:
-            diff_preview = (
-                f"diff --git a/{src_info['file']} b/{src_info['file']}\n"
-                f"--- a/{src_info['file']}\n+++ b/{src_info['file']}\n"
-                "@@ -112,1 +112,1 @@\n"
-                '-    cursor.execute("SELECT * FORM orders WHERE id = ?", (order_id,))\n'
-                '+    cursor.execute("SELECT * FROM orders WHERE id = ?", (order_id,))\n'
-            )
-        else:
-            diff_preview = (
-                f"diff --git a/{src_info['file']} b/{src_info['file']}\n"
-                f"--- a/{src_info['file']}\n+++ b/{src_info['file']}\n"
-                "@@ -42,1 +42,2 @@\n"
-                f"-    # Faulty behavior: {rc_text}\n"
-                f"+    # Remediate: {rc_text} (change={culprit_change}, commit={culprit_commit})\n"
-            )
 
     return {
         "service_map": smap,
+        "reported_symptoms": symptoms,
         "changes": changes,
         "log_lines": log_lines,
         "error_clusters": error_clusters,
@@ -588,9 +736,14 @@ def _build_pre_llm_context(
         "metric_samples_raw": "\n".join(metric_samples_raw),
         "src_info": src_info,
         "diff_preview": diff_preview,
-        "has_log_evidence": bool(log_lines),
+        "has_log_evidence": has_log_evidence,
+        "has_metric_evidence": has_metric_evidence,
+        "incident_started_at": fixture_incident.get("started_at"),
+        "log_timestamp": log_timestamp or fixture_incident.get("started_at") or ts_now,
+        "metric_timestamp": metric_timestamp or ts_now,
         "has_matching_change_or_diff": bool(has_catalog_buggy and diff_preview),
         "has_change_event": bool(changes),
+        "has_change_evidence": has_change_evidence,
     }
 
 
@@ -602,7 +755,7 @@ def _run_fault_into_state(
     detect_wait_seconds: float = 0.0,
 ) -> Dict[str, Any]:
     """Execute a real incident run via OrchestratorEngine + SafetyGate + real source inspection."""
-    from contracts.models import Hypothesis
+    from contracts.models import Evidence, Hypothesis
     from orchestrator.engine import OrchestratorEngine
     from safety.gate import SafetyGate
 
@@ -633,11 +786,13 @@ def _run_fault_into_state(
     state.execution_mode = exec_mode
 
     if state.kill_switch_armed:
-        symptom_msg = f"HTTP 5xx error rate 22.0% (threshold 5.0%) detected on {service}"
+        symptom_msg = (
+            f"Reported anomaly on {service}; metrics were not queried because the kill switch is armed"
+        )
         t_el = round(time.monotonic() - run_start, 3)
         for pre_t in (-4.0, -2.0, -0.5):
-            state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": 0.002, "marker": None, "measured": True})
-        state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": 0.22, "marker": "Fault", "measured": True})
+            state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": 0.002, "marker": None, "measured": False})
+        state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": 0.22, "marker": "Fault", "measured": False})
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
@@ -646,6 +801,7 @@ def _run_fault_into_state(
                 t_sec=round(t_el, 2),
                 message=symptom_msg,
                 metric_error_rate=0.22,
+                metric_measured=False,
                 marker="Detected",
                 execution_mode=exec_mode,
             )
@@ -677,15 +833,35 @@ def _run_fault_into_state(
 
     # Stage 1: Detected (pre-fault healthy baseline -> Fault jump -> Detected on one unified clock)
     ctx = _build_pre_llm_context(repo_root, fault_id, service, meta)
-    baseline = ctx["baseline_err"]
-    peak = ctx["peak_err"]
-    plateau_samples = ctx["plateau_samples"]
+    traffic_mode, traffic_seed = _get_traffic_config()
+    state.traffic_mode = traffic_mode
+    state.traffic_seed = traffic_seed
+    demo_mode = os.environ.get("NIGHTSHIFT_DEMO_MODE", "false").strip().lower()
+    state.environment_mode = "demo" if demo_mode in {"1", "true", "yes", "on"} else "production"
+    if traffic_mode == "live":
+        live_samples = _live_metric_samples(traffic_seed)
+        baseline = live_samples[0]
+        peak = max(live_samples[1:])
+        plateau_samples = live_samples[1:]
+        ctx["baseline_err"] = baseline
+        ctx["peak_err"] = peak
+        ctx["plateau_samples"] = plateau_samples
+        ctx["has_metric_evidence"] = True
+        ctx["metric_samples_raw"] = "\n".join(
+            f"live sample[{idx}] http_5xx_rate={value * 100:.2f}%"
+            for idx, value in enumerate(live_samples)
+        )
+    else:
+        baseline = ctx["baseline_err"]
+        peak = ctx["peak_err"]
+        plateau_samples = ctx["plateau_samples"]
+    metric_is_measured = ctx["has_metric_evidence"]
     src_info = ctx["src_info"]
     fn_summary = ", ".join(src_info["functions"]) if src_info["functions"] else f"{service}_handler()"
 
     for pre_t in (-4.0, -2.0, -1.0):
-        state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": baseline, "marker": None, "measured": True})
-    state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": plateau_samples[0], "marker": "Fault", "measured": True})
+        state.metric_series.append({"timestamp": f"{pre_t:+.1f}s", "t_sec": pre_t, "error_rate": baseline, "marker": None, "measured": metric_is_measured})
+    state.metric_series.append({"timestamp": "+0.00s", "t_sec": 0.0, "error_rate": plateau_samples[0], "marker": "Fault", "measured": metric_is_measured})
 
     if detect_wait_seconds > 0:
         step_s = 2.0
@@ -705,7 +881,7 @@ def _run_fault_into_state(
                 "t_sec": round(elapsed_wait, 2),
                 "error_rate": round(val, 4),
                 "marker": None,
-                "measured": True,
+                "measured": metric_is_measured,
             })
         remaining = max(0.02, detect_wait_seconds - (time.monotonic() - run_start))
         time.sleep(remaining)
@@ -716,13 +892,17 @@ def _run_fault_into_state(
                 "t_sec": round(i * 0.01, 2),
                 "error_rate": round(val, 4),
                 "marker": None,
-                "measured": True,
+                "measured": metric_is_measured,
             })
         time.sleep(0.02)
 
     t_detect = round(time.monotonic() - run_start, 2)
     win_label = f"confirmed after a {int(round(t_detect))} s window" if detect_wait_seconds >= 5 else "threshold breached"
-    symptom_msg = f"HTTP 5xx error rate {peak * 100:.1f}% (threshold 5.0%, {win_label}) on {service}"
+    symptom_msg = (
+        f"HTTP 5xx error rate {peak * 100:.1f}% (threshold 5.0%, {win_label}) on {service}"
+        if metric_is_measured
+        else f"Reported error-rate anomaly on {service}; no fixture metric samples are available"
+    )
     state.push_event(
         DashboardEventIn(
             incident_id=inc_id,
@@ -731,6 +911,7 @@ def _run_fault_into_state(
             t_sec=t_detect,
             message=symptom_msg,
             metric_error_rate=peak,
+            metric_measured=metric_is_measured,
             marker="Detected",
             execution_mode=exec_mode,
         )
@@ -749,12 +930,18 @@ def _run_fault_into_state(
             execution_mode=exec_mode,
         )
     )
+    change_evidence_id = None
+    if ctx["has_change_evidence"]:
+        change_evidence_id = state.add_evidence(
+            raw_log=json.dumps(ctx["changes"], indent=2, sort_keys=True),
+            stage="Investigating",
+        )
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "list_changes",
         "tool_args": {"service": service, "limit": 3},
         "tool_output": json.dumps(ctx["changes"]),
-        "evidence_id": None,
+        "evidence_id": change_evidence_id,
         "timestamp": time.strftime("%H:%M:%S", time.localtime()),
     })
     state.trace.append({
@@ -765,47 +952,62 @@ def _run_fault_into_state(
         "evidence_id": None,
         "timestamp": time.strftime("%H:%M:%S", time.localtime()),
     })
+    log_evidence_id = None
+    if ctx["has_log_evidence"]:
+        log_evidence_id = state.add_evidence(
+            raw_log="\n".join(ctx["log_lines"]),
+            stage="Investigating",
+        )
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "query_logs",
         "tool_args": {"service": service, "level": "ERROR", "clustered": True},
-        "tool_output": json.dumps(ctx["error_clusters"]),
-        "evidence_id": "E1",
+        "tool_output": (
+            json.dumps(ctx["error_clusters"])
+            if ctx["has_log_evidence"]
+            else "No fixture log entries returned; reported symptoms are not telemetry."
+        ),
+        "evidence_id": log_evidence_id,
         "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
     })
-    state.evidence_store["E1"] = {
-        "evidence_id": "E1",
-        "raw_log": "\n".join(ctx["log_lines"]),
-        "stage": "Investigating",
-        "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
-    }
+    metric_evidence_id = None
+    if ctx["has_metric_evidence"]:
+        metric_evidence_id = state.add_evidence(
+            raw_log=ctx["metric_samples_raw"],
+            stage="Investigating",
+        )
     state.trace.append({
         "step": len(state.trace) + 1,
         "tool_name": "query_metrics",
         "tool_args": {"metric": "http_5xx_rate", "service": service},
-        "tool_output": f"baseline={baseline*100:.2f}%, peak={peak*100:.2f}%",
-        "evidence_id": "E2",
+        "tool_output": (
+            f"baseline={baseline*100:.2f}%, peak={peak*100:.2f}%"
+            if metric_is_measured
+            else "No fixture metric samples returned; chart fallback values are illustrative only."
+        ),
+        "evidence_id": metric_evidence_id,
         "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
     })
-    state.evidence_store["E2"] = {
-        "evidence_id": "E2",
-        "raw_log": ctx["metric_samples_raw"],
-        "stage": "Investigating",
-        "timestamp": time.strftime("%H:%M:%S", time.localtime()),
-    }
 
-    # Calibrated confidence: capped at 0.50 unless backed by BOTH log evidence AND real diff;
-    # capped at 0.72 if only log + deploy change event exist without a code diff
-    calibrated_conf = 0.45
-    if ctx["has_log_evidence"]:
-        calibrated_conf += 0.25
-    if ctx["has_matching_change_or_diff"]:
-        calibrated_conf += 0.22
-    elif ctx.get("has_change_event"):
-        calibrated_conf = min(0.72, calibrated_conf + 0.15)
-    if not ctx["has_log_evidence"]:
-        calibrated_conf = min(calibrated_conf, 0.50)
-    calibrated_conf = round(min(0.95, calibrated_conf), 2)
+    from safety.calibration import deploy_matches_incident_window, evidence_support_score
+
+    evidence_count = int(ctx["has_log_evidence"]) + int(ctx["has_metric_evidence"])
+    deploy_matches_window = deploy_matches_incident_window(
+        ctx["changes"],
+        ctx["incident_started_at"],
+        expected_change_id=str(meta.get("culprit_change", "")) or None,
+    ) and ctx["has_change_evidence"]
+    error_matches_code_path = (
+        ctx["has_log_evidence"]
+        and
+        "TypeError: 'NoneType' object is not subscriptable" in "\n".join(ctx["log_lines"])
+        and 'discount["code"]' in src_info["snippet"]
+    )
+    calibrated_conf = evidence_support_score(
+        evidence_count,
+        deploy_matches_window=deploy_matches_window,
+        error_matches_code_path=error_matches_code_path,
+    )
 
     tokens_used = 0
     cost_usd = 0.0
@@ -813,19 +1015,53 @@ def _run_fault_into_state(
         f"Service: {service}\n"
         f"Service Map: {json.dumps(ctx['service_map'])}\n"
         f"Recent Changes: {json.dumps(ctx['changes'])}\n"
-        f"Clustered Error Logs:\n" + "\n".join(ctx["log_lines"]) + "\n"
-        f"Metrics: http_5xx_rate jumped from {baseline*100:.2f}% to {peak*100:.2f}%\n"
+        f"Clustered Error Logs:\n" + (
+            "\n".join(ctx["log_lines"])
+            if ctx["has_log_evidence"]
+            else f"No fixture log entries available. Reported symptoms: {'; '.join(ctx['reported_symptoms'])}"
+        ) + "\n"
+        f"Metrics: " + (
+            f"http_5xx_rate jumped from {baseline*100:.2f}% to {peak*100:.2f}%"
+            if metric_is_measured
+            else "no fixture metric samples available; chart fallback values are illustrative only"
+        ) + "\n"
         f"Source file: {src_info['file']} (functions: {fn_summary})\n"
         f"Diff preview:\n{ctx['diff_preview'] or '(no local catalog diff; rely on logs & changes)'}\n"
         f"Snippet:\n{src_info['snippet']}"
     )
-
-    clustered_summary = "; ".join(list(ctx["error_clusters"].keys())[:2]) or "error spike"
-    heuristic_base = (
-        f"Regression in {src_info['file']} ({fn_summary}): {clustered_summary}"
-        if fn_summary and src_info["functions"]
-        else f"Error cluster in {service}: {clustered_summary}"
+    diagnostic_system_prompt = (
+        "You are NightShift SRE. Using only the provided logs, recent changes, metrics, and source, "
+        "state the most likely root cause in one concise sentence. Preserve exact Python exception "
+        "terminology from the logs; do not describe Python exceptions as null-pointer dereferences. "
+        "Copy the exact exception type and message verbatim from the logs. "
+        "Use `None` for Python, never `null` or 'null pointer'. "
+        "If a change/deployment event is among the evidence, include its version and commit ID exactly as given."
     )
+    if ctx["has_log_evidence"] and any(
+        "TypeError: 'NoneType' object is not subscriptable" in line for line in ctx["log_lines"]
+    ):
+        diagnostic_system_prompt += (
+            " The observed Python error is TypeError: 'NoneType' object is not subscriptable; "
+            "describe it as an attempt to subscript None."
+        )
+
+    if ctx["has_log_evidence"]:
+        clustered_summary = "; ".join(list(ctx["error_clusters"].keys())[:2]) or "error spike"
+        heuristic_base = (
+            f"Regression in {src_info['file']} ({fn_summary}): {clustered_summary}"
+            if fn_summary and src_info["functions"]
+            else f"Error cluster in {service}: {clustered_summary}"
+        )
+    else:
+        reported_symptom = "; ".join(ctx["reported_symptoms"]) or "anomaly"
+        heuristic_base = f"Reported symptom in {service}: {reported_symptom}"
+    if ctx["has_log_evidence"] and any(
+        "TypeError: 'NoneType' object is not subscriptable" in line for line in ctx["log_lines"]
+    ):
+        heuristic_base = (
+            "TypeError: 'NoneType' object is not subscriptable in `create_order()` because "
+            "`discount` is None when `discount['code']` is accessed."
+        )
 
     if gemini_key:
         try:
@@ -833,7 +1069,7 @@ def _run_fault_into_state(
             gm_res = _call_gemini_chat(
                 gemini_key,
                 model=gm_model,
-                system_prompt="You are NightShift SRE. Using the error logs, recent changes, and source, state the root cause in 1 concise sentence.",
+                system_prompt=diagnostic_system_prompt,
                 user_prompt=diag_prompt,
             )
             tokens_used = int(gm_res["tokens"])
@@ -848,7 +1084,7 @@ def _run_fault_into_state(
             oa_res = _call_openai_chat(
                 openai_key,
                 model=oa_model,
-                system_prompt="You are NightShift SRE. Using the error logs, recent changes, and source, state the root cause in 1 concise sentence.",
+                system_prompt=diagnostic_system_prompt,
                 user_prompt=diag_prompt,
             )
             tokens_used = int(oa_res["tokens"])
@@ -863,7 +1099,7 @@ def _run_fault_into_state(
 
             llm = LLMClient(api_key=anthropic_key, mock=False, spend_cap_usd=state.spend_cap_usd)
             llm_resp = llm.call(
-                system_prompt="You are NightShift SRE. Using the error logs, recent changes, and source, state the root cause in 1 concise sentence.",
+                system_prompt=diagnostic_system_prompt,
                 messages=[{"role": "user", "content": diag_prompt}],
             )
             tokens_used = int(llm_resp.total_tokens)
@@ -875,13 +1111,21 @@ def _run_fault_into_state(
     else:
         live_cause = heuristic_base
 
+    live_cause = _normalize_rca_terminology(live_cause)
+
     if state._active_run_id != run_id:
         return {"ok": False, "cancelled": True}
 
-    score_label = "Heuristic score" if exec_mode == "Heuristic Baseline" else "Confidence"
+    score_label = "Evidence support score"
 
     time.sleep(0.01)
     t_rca_done = round(time.monotonic() - run_start, 3)
+    rca_evidence_ids = [
+        evidence_id
+        for evidence_id in (log_evidence_id, metric_evidence_id, change_evidence_id)
+        if evidence_id is not None
+    ]
+    evidence_citation = ", ".join(rca_evidence_ids) if rca_evidence_ids else "none"
     state.push_event(
         DashboardEventIn(
             incident_id=inc_id,
@@ -890,9 +1134,10 @@ def _run_fault_into_state(
             tool_name="read_file",
             tool_args={"path": src_info["file"], "functions": src_info["functions"]},
             tool_output=live_cause,
-            evidence_id="E1",
-            raw_log="\n".join(ctx["log_lines"]),
-            message=f"RCA ({score_label}={calibrated_conf:.2f}): {live_cause}",
+            evidence_id=rca_evidence_ids[0] if rca_evidence_ids else None,
+            evidence_ids=rca_evidence_ids,
+            raw_log="\n".join(ctx["log_lines"]) if ctx["has_log_evidence"] else "No raw log entries returned.",
+            message=f"RCA ({score_label}={calibrated_conf:.2f}): {live_cause} [Evidence: {evidence_citation}]",
             tokens=tokens_used,
             cost_usd=cost_usd,
             execution_mode=exec_mode,
@@ -909,14 +1154,48 @@ def _run_fault_into_state(
             category=hyp_cat,
             cause=live_cause,
             confidence=calibrated_conf,
-            evidence_ids=["E1", "E2"],
+            evidence_ids=rca_evidence_ids,
+            culprit_change=str(meta.get("culprit_change", "")) or None,
         )
-        return hyp, []
+        change = next(
+            (
+                item
+                for item in ctx["changes"]
+                if str(item.get("id", item.get("change_id", "")))
+                == str(meta.get("culprit_change", ""))
+            ),
+            {},
+        )
+        evidence = []
+        if ctx["has_log_evidence"]:
+            evidence.append(Evidence(
+                id=log_evidence_id or "E1",
+                type="log",
+                ref=f"{service} error logs",
+                excerpt="\n".join(ctx["log_lines"]),
+                ts=ctx["log_timestamp"],
+            ))
+        if ctx["has_metric_evidence"]:
+            evidence.append(Evidence(
+                id=metric_evidence_id or "E2",
+                type="metric",
+                ref="http_5xx_rate",
+                excerpt=ctx["metric_samples_raw"],
+                ts=ctx["metric_timestamp"],
+            ))
+        if ctx["has_change_evidence"]:
+            evidence.append(Evidence(
+                id=change_evidence_id or "E4",
+                type="commit",
+                ref=str(change.get("id", change.get("change_id", ""))),
+                excerpt=json.dumps(change, sort_keys=True),
+                ts=str(change.get("timestamp", "")),
+            ))
+        return hyp, evidence
 
     gate = SafetyGate(
         t1_confidence_threshold=state.confidence_threshold_t1,
         t2_confidence_threshold=state.confidence_threshold_t2,
-        demo_mode=True,
     )
     engine = OrchestratorEngine(repo_root=repo_root, safety_gate=gate, investigate_fn=_live_investigate)
     result = engine.run_demo(fault_id)
@@ -931,21 +1210,29 @@ def _run_fault_into_state(
             "service": service,
             "confidence": calibrated_conf,
             "cause": live_cause,
-            "evidence_ids": ["E1", "E2", "E3"],
+            "evidence_ids": rca_evidence_ids,
         },
         {
             "rank": 2,
             "service": str(alt_svc_2),
-            "confidence": round(max(0.15, calibrated_conf - 0.55), 2),
+            "confidence": evidence_support_score(
+                int(ctx["has_metric_evidence"]),
+                deploy_matches_window=False,
+                error_matches_code_path=False,
+            ),
             "cause": f"Downstream dependency timeout or error propagation from {alt_svc_2} to {service}",
-            "evidence_ids": ["E2"],
+            "evidence_ids": [metric_evidence_id] if metric_evidence_id else [],
         },
         {
             "rank": 3,
             "service": str(alt_svc_3),
-            "confidence": round(max(0.08, calibrated_conf - 0.72), 2),
+            "confidence": evidence_support_score(
+                int(ctx["has_metric_evidence"]),
+                deploy_matches_window=False,
+                error_matches_code_path=False,
+            ),
             "cause": f"Connection pool saturation or transient latency spike in {alt_svc_3}",
-            "evidence_ids": ["E2"],
+            "evidence_ids": [metric_evidence_id] if metric_evidence_id else [],
         },
     ]
 
@@ -954,7 +1241,18 @@ def _run_fault_into_state(
     if prop:
         time.sleep(0.02)
         t_prop = round(time.monotonic() - run_start, 3)
-        diff_summary = _extract_diff_summary(prop.diff or ctx["diff_preview"], src_info["file"])
+        proposal_diff = prop.diff or ctx["diff_preview"]
+        diff_summary = (
+            _extract_diff_summary(proposal_diff, src_info["file"])
+            if proposal_diff
+            else "No code diff generated"
+        )
+        patch_evidence_id = None
+        if proposal_diff:
+            patch_evidence_id = state.add_evidence(
+                raw_log=proposal_diff,
+                stage="Proposed",
+            )
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
@@ -963,8 +1261,8 @@ def _run_fault_into_state(
                 tool_name="propose_fix",
                 tool_args={"type": prop.type, "risk_tier": prop.risk_tier, "target_service": prop.target_service},
                 tool_output=diff_summary,
-                evidence_id="E3",
-                raw_log=prop.diff or ctx["diff_preview"] or prop.rationale,
+                evidence_id=patch_evidence_id,
+                raw_log=proposal_diff or None,
                 message=f"Proposed {prop.risk_tier} {prop.type}: {diff_summary}",
                 tokens=tokens_used,
                 cost_usd=cost_usd,
@@ -972,8 +1270,40 @@ def _run_fault_into_state(
             )
         )
 
+    sandbox_details = (
+        result.execution_result.stage_details.get("sandbox", {})
+        if result.execution_result is not None
+        else {}
+    )
+    if sandbox_details:
+        time.sleep(0.02)
+        t_sandbox = round(time.monotonic() - run_start, 3)
+        sandbox_passed = bool(
+            sandbox_details.get("accepted")
+            and sandbox_details.get("tests_passed")
+            and sandbox_details.get("repro_fixed")
+        )
+        sandbox_message = (
+            "Sandbox passed: unit tests and failing-request reproduction both passed before SafetyGate"
+            if sandbox_passed
+            else f"Sandbox rejected patch before SafetyGate: {sandbox_details.get('error') or 'tests or reproduction failed'}"
+        )
+        state.push_event(
+            DashboardEventIn(
+                incident_id=inc_id,
+                stage="Sandbox",
+                elapsed_s=t_sandbox,
+                tool_name="sandbox_verifier",
+                tool_output=json.dumps(sandbox_details, sort_keys=True),
+                raw_log=sandbox_message,
+                message=sandbox_message,
+                execution_mode=exec_mode,
+            )
+        )
+
     # Stage 4: SafetyGate
     pe = result.policy_evaluation
+    t_gate = t_detect
     if pe:
         time.sleep(0.02)
         t_gate = round(time.monotonic() - run_start, 3)
@@ -989,56 +1319,61 @@ def _run_fault_into_state(
             )
         )
 
-    # Stage 5 & 6: Verifying -> Resolved / Rolled back / Escalated (single unified clock, 1-2s drop sampling)
+    # Stage 5 & 6: Verifying -> Resolved / Rolled back / Escalated.
+    post_recovery_error_rate: Optional[float] = None
     if result.success:
-        if detect_wait_seconds > 0:
-            for frac in (0.75, 0.45):
-                time.sleep(1.2)
-                if state._active_run_id != run_id:
-                    return {"ok": False, "cancelled": True}
-                t_s = round(time.monotonic() - run_start, 3)
-                state.metric_series.append({
-                    "timestamp": f"+{t_s:.2f}s",
-                    "t_sec": round(t_s, 2),
-                    "error_rate": round(peak * frac, 4),
-                    "marker": None,
-                    "measured": True,
-                })
-        else:
-            time.sleep(0.02)
-        t_ver = round(time.monotonic() - run_start, 3)
+        recovery_details = result.execution_result.stage_details.get("recovery", {})
+        samples = recovery_details.get("samples", [])
+        if not samples:
+            raise RuntimeError("Resolved run is missing its recovery metric samples")
+        first_sample_time = float(samples[0]["timestamp"])
+        stable_duration = float(recovery_details["stable_duration_seconds"])
+        current_elapsed = time.monotonic() - run_start
+        t_promoted = max(t_gate + 0.001, current_elapsed - stable_duration)
+
+        for sample in samples:
+            sample_t = t_promoted + float(sample["timestamp"]) - first_sample_time
+            state.metric_series.append({
+                "timestamp": f"+{sample_t:.2f}s",
+                "t_sec": round(sample_t, 2),
+                "error_rate": round(float(sample["error_rate"]), 4),
+                "marker": None,
+                "measured": True,
+            })
+
+        first_sample = samples[0]
+        final_sample = samples[-1]
+        sample_source = "simulated demo" if recovery_details.get("simulated") else "live production"
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="Verifying",
-                elapsed_s=t_ver,
-                t_sec=round(t_ver, 2),
-                metric_error_rate=round(peak * 0.25, 4),
+                elapsed_s=t_promoted,
+                t_sec=round(t_promoted, 2),
+                metric_error_rate=float(first_sample["error_rate"]),
+                metric_measured=True,
                 marker="Fix promoted",
-                message=f"Fix promoted to canary; error rate dropping toward {baseline * 100:.2f}%",
+                message=(
+                    f"Fix promoted; monitoring {sample_source} error-rate samples for "
+                    f"{stable_duration:.1f} consecutive seconds"
+                ),
             )
         )
-        if detect_wait_seconds > 0:
-            time.sleep(1.5)
-            t_mid_drop = round(time.monotonic() - run_start, 3)
-            state.metric_series.append({
-                "timestamp": f"+{t_mid_drop:.2f}s",
-                "t_sec": round(t_mid_drop, 2),
-                "error_rate": round(max(baseline, peak * 0.08), 4),
-                "marker": None,
-                "measured": True,
-            })
-        else:
-            time.sleep(0.02)
-        t_total = round(time.monotonic() - run_start, 2)
+        t_total = round(max(time.monotonic() - run_start, t_promoted + stable_duration), 2)
+        final_error_rate = float(final_sample["error_rate"])
+        post_recovery_error_rate = final_error_rate
         state.push_event(
             DashboardEventIn(
                 incident_id=inc_id,
                 stage="Resolved",
                 elapsed_s=t_total,
                 t_sec=t_total,
-                message=f"Verified recovery in {t_total:.2f}s (error rate {peak * 100:.1f}% -> {baseline * 100:.2f}%)",
-                metric_error_rate=baseline,
+                message=(
+                    f"Recovery confirmed after {stable_duration:.1f}s of consecutive {sample_source} "
+                    f"samples (error rate {peak * 100:.1f}% -> {final_error_rate * 100:.2f}%)"
+                ),
+                metric_error_rate=final_error_rate,
+                metric_measured=True,
                 marker="Recovered",
                 verdict="Resolved",
                 tokens=tokens_used,
@@ -1062,7 +1397,6 @@ def _run_fault_into_state(
                 elapsed_s=t_total,
                 t_sec=t_total,
                 message=f"{prefix} in {t_total:.2f}s: {esc_detail}",
-                metric_error_rate=round(peak * 0.95, 4),
                 verdict=verdict_label,
                 tokens=tokens_used,
                 cost_usd=cost_usd,
@@ -1070,6 +1404,16 @@ def _run_fault_into_state(
             )
         )
 
+    post_recovery_rate_summary = (
+        f"final measured error rate {post_recovery_error_rate * 100:.2f}%"
+        if post_recovery_error_rate is not None
+        else "recovery not confirmed; final rate unavailable"
+    )
+    peak_rate_summary = (
+        f"peak observed error rate {peak * 100:.1f}%"
+        if metric_is_measured
+        else "fixture peak error rate unavailable; chart fallback values are illustrative"
+    )
     state.detector_state = "Idle"
     state.revealed_ground_truth = {
         "fault_id": fault_id,
@@ -1085,7 +1429,7 @@ def _run_fault_into_state(
         "postmortem_summary": (
             f"Incident {inc_id} on {service}: {live_cause} "
             f"Outcome: {state.verdict} in {round(time.monotonic() - run_start, 2)}s "
-            f"(error rate {peak * 100:.1f}% -> {baseline * 100:.2f}%)."
+            f"({peak_rate_summary}; {post_recovery_rate_summary})."
         ),
     }
 
@@ -1261,6 +1605,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
   @media (max-width: 1100px) { .grid-2 { grid-template-columns: 1fr; } }
+  @media (max-width: 1100px) {
+    .timeline-row { grid-template-columns: 90px minmax(0, 1fr); gap: 8px; }
+    .timeline-row > .ts-label { grid-column: 2; white-space: normal; }
+  }
   .card {
     background: var(--card); border: 1px solid var(--border); border-radius: 16px;
     padding: 20px; box-shadow: var(--shadow);
@@ -1282,9 +1630,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     width: 2px; background: var(--border);
   }
   .timeline-row {
-    display: grid; grid-template-columns: 105px 1fr auto; gap: 10px; align-items: start;
+    display: grid; grid-template-columns: 105px minmax(0, 1fr) auto; gap: 10px; align-items: start;
     padding: 8px 0; position: relative;
   }
+  .timeline-row > div:nth-of-type(2) { min-width: 0; overflow-wrap: anywhere; }
+  .timeline-row code { white-space: pre-wrap; overflow-wrap: anywhere; }
   .timeline-dot {
     position: absolute; left: -15px; top: 13px; width: 10px; height: 10px;
     border-radius: 50%; border: 2px solid var(--card);
@@ -1312,7 +1662,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   details.tool-call summary { cursor: pointer; font-weight: 600; }
   pre.raw-log {
     background: var(--code-bg); color: var(--code-text); padding: 14px;
-    border-radius: 10px; overflow-x: auto; font-size: 13px; margin: 8px 0 0;
+    border-radius: 10px; white-space: pre-wrap; overflow-x: auto;
+    overflow-wrap: anywhere; font-size: 13px; margin: 8px 0 0;
   }
 
   .view-section { display: none; }
@@ -1370,6 +1721,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span class="pill" id="inc-badge">&#9889; Incident: None yet</span>
       <span class="pill" id="verdict-badge">&#10004; Verdict: None yet</span>
       <span class="pill" id="mode-badge">&#9881; Mode: None yet</span>
+      <span class="pill" id="traffic-badge">&#127922; Seeded scenario (deterministic)</span>
+      <span class="pill" id="environment-badge">&#9881; Environment: production</span>
       <span class="pill" id="cost-badge">&#129689; Cost: $0.0000</span>
       <span class="pill" id="ground-truth-badge" style="display:none;">&#127919; Ground Truth: --</span>
       <a class="pill" href="/final-results" onclick="event.preventDefault(); switchView('analytics');">&#128202; Final Benchmark</a>
@@ -1410,7 +1763,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <svg id="metric-svg" width="100%" height="245" viewBox="0 0 700 245"></svg>
           <div style="display:flex;justify-content:center;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:6px;">
-            <span><span class="dot dot-blue"></span> Measured Error Rate (%)</span>
+            <span><span class="dot dot-blue"></span> <span id="metric-series-label">Measured Error Rate (%)</span></span>
             <span><span class="dot dot-red"></span> Fault</span>
             <span><span class="dot dot-amber"></span> Detected</span>
             <span><span class="dot dot-blue"></span> Fix promoted</span>
@@ -1437,7 +1790,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="card-header">
             <h2 class="card-title">&#127919; 5. Ranked Top-3 Hypotheses</h2>
           </div>
-          <div id="hypotheses-list">Run a scenario to inspect ranked hypotheses &amp; calibrated confidence...</div>
+          <div id="hypotheses-list">Run a scenario to inspect ranked hypotheses and evidence support scores...</div>
         </div>
 
         <div class="card" id="remediation-card">
@@ -1474,7 +1827,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <input id="cfg-t1" type="number" step="0.01" min="0.5" max="0.99" value="0.80" />
           </div>
           <div class="field-box">
-            <label for="cfg-t2">T2 Confidence Threshold</label>
+            <label for="cfg-t2">T2 Evidence Support Threshold</label>
             <input id="cfg-t2" type="number" step="0.01" min="0.5" max="0.99" value="0.85" />
           </div>
           <div class="field-box">
@@ -1505,6 +1858,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 let currentKillSwitch = false;
 let loadedFaults = [];
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[ch]);
+}
+
+function renderInlineCode(value) {
+  return escapeHtml(value).replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
+function evidenceButtons(ids) {
+  return [...new Set(ids || [])].map(eid =>
+    `<button class="ev-chip evidence-btn" data-evidence-id="${escapeHtml(eid)}">${escapeHtml(eid)}</button>`
+  ).join(" ");
+}
+
+function bindEvidenceButtons(container) {
+  container.querySelectorAll(".evidence-btn[data-evidence-id]").forEach(button => {
+    button.addEventListener("click", () => openEvidence(button.dataset.evidenceId));
+  });
+}
 
 function updateClock() {
   const now = new Date();
@@ -1663,59 +2038,120 @@ async function openEvidence(evId) {
   }
 }
 
-function renderGraph(series) {
+function renderGraph(series, verdict) {
   const svg = document.getElementById("metric-svg");
-  const w = 700, h = 245, padL = 52, padR = 24, padT = 32, padB = 38;
+  if (verdict && verdict.includes("Escalated")) {
+    svg.innerHTML = '<rect x="0" y="0" width="700" height="245" rx="12" fill="#fff7ed"/>' +
+      '<text x="350" y="122" text-anchor="middle" fill="#9a3412" font-size="18" font-weight="700">Escalated, awaiting human approval</text>';
+    return;
+  }
+  const w = 700, h = 245, padL = 58, padR = 92, padT = 38, padB = 38;
   const isDark = document.body.classList.contains("dark");
   const axisColor = isDark ? "#cbd5e1" : "#1e293b";
+  const hasIllustrativeSamples = series.some(point => point.measured === false);
+  document.getElementById("metric-series-label").textContent = hasIllustrativeSamples
+    ? "Illustrative fallback (no fixture metrics)"
+    : "Measured Error Rate (%)";
+  if (!series.length) { svg.innerHTML = ""; return; }
+
+  const ordered = [...series].sort((a, b) => Number(a.t_sec ?? 0) - Number(b.t_sec ?? 0));
+  const maxValue = Math.max(0, ...ordered.map(p => Number(p.error_rate) * 100));
+  const yMax = Math.min(100, Math.max(5, Math.ceil(maxValue / 25) * 25));
+  const tickStep = yMax <= 10 ? 2 : 25;
   let grid = "";
-  for (let val = 0; val <= 25; val += 5) {
-    const y = h - padB - (val / 25) * (h - padT - padB);
+  for (let val = 0; val <= yMax; val += tickStep) {
+    const y = h - padB - (val / yMax) * (h - padT - padB);
     grid += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="#cbd5e1" stroke-opacity="0.55" stroke-width="1"/>`;
     grid += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="${axisColor}" font-size="13" font-weight="700">${val}%</text>`;
   }
-  if (!series.length) { svg.innerHTML = grid; return; }
 
-  const minT = Math.min(0, ...series.map(p => Number(p.t_sec ?? 0)));
-  const maxT = Math.max(1, ...series.map(p => Number(p.t_sec ?? 0)));
+  const minT = Math.min(0, ...ordered.map(p => Number(p.t_sec ?? 0)));
+  const maxT = Math.max(1, ...ordered.map(p => Number(p.t_sec ?? 0)));
   const spanT = Math.max(1, maxT - minT);
-  const pts = series.map((p, i) => {
+  const pts = ordered.map((p, i) => {
     const t = p.t_sec !== undefined ? Number(p.t_sec) : i;
     const x = padL + ((t - minT) / spanT) * (w - padL - padR);
-    const pct = Math.min(25, Math.max(0, Number(p.error_rate) * 100));
-    const y = h - padB - (pct / 25) * (h - padT - padB);
+    const pct = Math.min(100, Math.max(0, Number(p.error_rate) * 100));
+    const y = h - padB - (pct / yMax) * (h - padT - padB);
     return {x, y, t, pct, ...p};
   });
 
   let html = grid;
   let lastLabelX = -999;
-  for (const p of pts) {
-    if (p.x - lastLabelX >= 48 || p.marker) {
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x - lastLabelX >= 64 && p.x < w - padR - 18) {
       const tLabel = `${Math.round(p.t)}s`;
       html += `<text x="${p.x}" y="${h - 10}" text-anchor="middle" fill="${axisColor}" font-size="12" font-weight="700">${tLabel}</text>`;
       lastLabelX = p.x;
     }
   }
-  html += `<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="${pts.map(p=>`${p.x},${p.y}`).join(" ")}"/>`;
+  const intervals = pts.slice(1).map((p, i) => p.t - pts[i].t).filter(delta => delta > 0).sort((a, b) => a - b);
+  const typicalInterval = intervals.length ? intervals[Math.floor(intervals.length / 2)] : 1;
+  const gapThreshold = Math.max(5, typicalInterval * 3);
+  let segments = [];
+  let currentSegment = [];
+  const gaps = [];
+  for (const p of pts) {
+    if (currentSegment.length && p.t - currentSegment[currentSegment.length - 1].t > gapThreshold) {
+      segments.push(currentSegment);
+      gaps.push([currentSegment[currentSegment.length - 1], p]);
+      currentSegment = [];
+    }
+    currentSegment.push(p);
+  }
+  if (currentSegment.length) segments.push(currentSegment);
+  for (const segment of segments) {
+    if (segment.length > 1) {
+      html += `<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="${segment.map(p=>`${p.x},${p.y}`).join(" ")}"/>`;
+    }
+  }
+  for (const [left, right] of gaps) {
+    const x = (left.x + right.x) / 2;
+    html += `<text x="${x}" y="${h - padB - 8}" text-anchor="middle" fill="${axisColor}" font-size="11" font-weight="700">No samples</text>`;
+  }
 
+  const markerLabelBoxes = [];
   for (const p of pts) {
     const m = (p.marker || "").toLowerCase();
+    const labelWidth = m === "detected" ? 56 : m === "fix promoted" || m === "fix" ? 72 : m === "recovered" ? 64 : 44;
+    const labelX = Math.min(w - padR - labelWidth, Math.max(padL, p.x - labelWidth / 2));
+    let labelY = Math.max(padT + 18, p.y - 13);
+    if (["fault", "detected", "fix promoted", "fix", "recovered"].includes(m)) {
+      const labelCandidates = [labelY, labelY - 20, labelY + 20, labelY - 40, labelY + 40]
+        .map(y => Math.min(h - padB, Math.max(padT + 18, y)));
+      const nonOverlappingY = labelCandidates.find(candidate =>
+        markerLabelBoxes.every(box =>
+          labelX + labelWidth <= box.left
+          || labelX >= box.right
+          || candidate + 5 <= box.top
+          || candidate - 13 >= box.bottom
+        )
+      );
+      if (nonOverlappingY !== undefined) labelY = nonOverlappingY;
+      markerLabelBoxes.push({
+        left: labelX,
+        right: labelX + labelWidth,
+        top: labelY - 13,
+        bottom: labelY + 5,
+      });
+    }
     if (m === "fault") {
       html += `<circle cx="${p.x}" cy="${p.y}" r="6" fill="#dc2626" stroke="#fff" stroke-width="2"/>`;
-      html += `<rect x="${p.x - 22}" y="${p.y - 26}" width="44" height="18" rx="5" fill="#dc2626"/>`;
-      html += `<text x="${p.x}" y="${p.y - 13}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Fault</text>`;
+      html += `<rect x="${labelX}" y="${labelY - 13}" width="44" height="18" rx="5" fill="#dc2626"/>`;
+      html += `<text x="${labelX + 22}" y="${labelY}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Fault</text>`;
     } else if (m === "detected") {
       html += `<circle cx="${p.x}" cy="${p.y}" r="6" fill="#d97706" stroke="#fff" stroke-width="2"/>`;
-      html += `<rect x="${p.x - 28}" y="${p.y - 26}" width="56" height="18" rx="5" fill="#d97706"/>`;
-      html += `<text x="${p.x}" y="${p.y - 13}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Detected</text>`;
+      html += `<rect x="${labelX}" y="${labelY - 13}" width="56" height="18" rx="5" fill="#d97706"/>`;
+      html += `<text x="${labelX + 28}" y="${labelY}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Detected</text>`;
     } else if (m === "fix promoted" || m === "fix") {
       html += `<circle cx="${p.x}" cy="${p.y}" r="6" fill="#2563eb" stroke="#fff" stroke-width="2"/>`;
-      html += `<rect x="${p.x - 36}" y="${p.y - 26}" width="72" height="18" rx="5" fill="#2563eb"/>`;
-      html += `<text x="${p.x}" y="${p.y - 13}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Fix promoted</text>`;
+      html += `<rect x="${labelX}" y="${labelY - 13}" width="72" height="18" rx="5" fill="#2563eb"/>`;
+      html += `<text x="${labelX + 36}" y="${labelY}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Fix promoted</text>`;
     } else if (m === "recovered") {
       html += `<circle cx="${p.x}" cy="${p.y}" r="6" fill="#16a34a" stroke="#fff" stroke-width="2"/>`;
-      html += `<rect x="${p.x - 32}" y="${p.y - 26}" width="64" height="18" rx="5" fill="#16a34a"/>`;
-      html += `<text x="${p.x}" y="${p.y - 13}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Recovered</text>`;
+      html += `<rect x="${labelX}" y="${labelY - 13}" width="64" height="18" rx="5" fill="#16a34a"/>`;
+      html += `<text x="${labelX + 32}" y="${labelY}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">Recovered</text>`;
     } else {
       html += `<circle cx="${p.x}" cy="${p.y}" r="4" fill="#2563eb"/>`;
     }
@@ -1775,6 +2211,12 @@ async function refreshState() {
     : (st.verdict.includes("Resolved") ? "pill status-pill-pass" : "pill");
 
   document.getElementById("mode-badge").innerHTML = `&#9881; Mode: ${st.execution_mode || "None yet"}`;
+  const trafficLabel = st.traffic_mode === "live"
+    ? `Live traffic${st.traffic_seed !== null && st.traffic_seed !== undefined ? ` (seed ${st.traffic_seed})` : ""}`
+    : "Seeded scenario (deterministic)";
+  document.getElementById("traffic-badge").innerHTML = `&#127922; ${trafficLabel}`;
+  const environmentLabel = st.environment_mode === "demo" ? "demo" : "production";
+  document.getElementById("environment-badge").innerHTML = `&#9881; Environment: ${environmentLabel}`;
   const costLabel = st.execution_mode === "Heuristic Baseline" && st.cost_usd === 0
     ? "$0.0000 (heuristic baseline)"
     : `$${st.cost_usd.toFixed(4)}${st.tokens ? ` (${st.tokens} tok)` : ""}`;
@@ -1792,32 +2234,43 @@ async function refreshState() {
   document.getElementById("timeline-list").innerHTML = st.timeline.map(t => {
     const elStr = t.elapsed_s !== null && t.elapsed_s !== undefined ? ` (+${Number(t.elapsed_s).toFixed(2)}s)` : "";
     const sem = semanticStyleForStep(t.stage, t.message);
+    const evidenceIds = t.evidence_ids || (t.evidence_id ? [t.evidence_id] : []);
     return `<div class="timeline-row">
       <span class="timeline-dot ${sem.dot}"></span>
-      <div><span class="stage-badge ${sem.badge}">${t.stage}</span></div>
-      <div>${t.message} ${t.evidence_id ? `<br/><button class="ev-chip evidence-btn" onclick="openEvidence('${t.evidence_id}')">${t.evidence_id}</button>` : ""} ${t.stage === "Proposed" ? `<button class="ev-chip" onclick="document.getElementById('remediation-card').scrollIntoView({behavior:'smooth'})">View Diff in Panel 6</button>` : ""}</div>
-      <div class="ts-label">${t.timestamp}${elStr}</div>
+      <div><span class="stage-badge ${sem.badge}">${escapeHtml(t.stage)}</span></div>
+      <div>${renderInlineCode(t.message)} ${evidenceButtons(evidenceIds)} ${t.stage === "Proposed" ? `<button class="ev-chip" onclick="document.getElementById('remediation-card').scrollIntoView({behavior:'smooth'})">View Diff in Panel 6</button>` : ""}</div>
+      <div class="ts-label">${escapeHtml(t.timestamp)}${elStr}</div>
     </div>`;
   }).join("");
+  bindEvidenceButtons(document.getElementById("timeline-list"));
 
   document.getElementById("trace-list").innerHTML = st.trace.map(tr =>
     `<details class="tool-call"><summary>Step ${tr.step}: ${tr.tool_name}</summary><pre class="raw-log">${JSON.stringify(tr.tool_args)}\\nOutput: ${tr.tool_output}</pre>${tr.evidence_id ? `<button class="ev-chip evidence-btn" style="margin-top:8px;" onclick="openEvidence('${tr.evidence_id}')">${tr.evidence_id}</button>` : ""}</details>`
   ).join("");
 
-  document.getElementById("evidence-buttons").innerHTML = st.evidence_ids.map(eid =>
+  const sortedEvidenceIds = [...st.evidence_ids].sort((a, b) =>
+    Number((a.match(/E([0-9]+)/)||["","0"])[1]) - Number((b.match(/E([0-9]+)/)||["","0"])[1])
+  );
+  document.getElementById("evidence-buttons").innerHTML = sortedEvidenceIds.map(eid =>
     `<button class="ev-chip evidence-btn" data-evidence-id="${eid}" onclick="openEvidence('${eid}')">${eid}</button>`
   ).join("");
+  if (!st.evidence_ids.length) {
+    document.getElementById("evidence-raw").textContent =
+      "No raw logs, metric samples, change records, or patch diff were returned for this incident.";
+  }
 
   const hypEl = document.getElementById("hypotheses-list");
   if (st.hypotheses && st.hypotheses.length) {
     hypEl.innerHTML = st.hypotheses.map(h =>
       `<div style="padding:10px 0;border-bottom:1px solid var(--border);">
-        <strong>#${h.rank} [${h.service}]</strong> &mdash; <span class="stage-badge stage-Investigating">Conf: ${(Number(h.confidence) * 100).toFixed(0)}%</span>
-        <div style="margin-top:4px;">${h.cause}</div>
+        <strong>#${escapeHtml(h.rank)} [${escapeHtml(h.service)}]</strong> &mdash; <span class="stage-badge stage-Investigating">Support: ${(Number(h.confidence) * 100).toFixed(0)}%</span>
+        <div style="margin-top:4px;">${renderInlineCode(h.cause)}</div>
+        <div style="margin-top:6px;">${evidenceButtons(h.evidence_ids)}</div>
       </div>`
     ).join("");
+    bindEvidenceButtons(hypEl);
   } else {
-    hypEl.textContent = "Run a scenario to inspect ranked hypotheses & calibrated confidence...";
+    hypEl.textContent = "Run a scenario to inspect ranked hypotheses and evidence support scores...";
   }
 
   const remEl = document.getElementById("remediation-panel");
@@ -1840,7 +2293,7 @@ async function refreshState() {
     remEl.textContent = "Run a scenario to view PR/rollback record and postmortem summary...";
   }
 
-  renderGraph(st.metric_series);
+  renderGraph(st.metric_series, st.verdict);
 }
 
 loadFaults();

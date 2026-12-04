@@ -1,7 +1,7 @@
 [
   {
     "fault_id": "fault_001_bad_deploy",
-    "title": "Bad Deploy: VIP Discount Null Pointer",
+    "title": "Bad Deploy: TypeError when subscripting None in VIP discount handling",
     "category": "code",
     "target_service": "orders",
     "difficulty": "easy",
@@ -9,7 +9,7 @@
     "culprit_commit": "c0ffee14a",
     "root_cause": "TypeError: 'NoneType' object is not subscriptable when order payload lacks a discount key in create_order()",
     "visible_symptoms": [
-      "HTTP 500 error rate spiked to 35% on POST /orders",
+      "HTTP 500 error rate peaked at 81.82% on POST /orders (45 errors of 55 requests)",
       "Gateway returning 500/502 errors on customer checkout flow",
       "Logs show unhandled TypeError at discount['code']"
     ],
@@ -361,7 +361,7 @@
     "difficulty": "easy",
     "culprit_change": "dep_20261123_v1.0.17",
     "culprit_commit": "b3d5f7a9",
-    "root_cause": "Regression re-introducing fault_001 VIP discount null pointer bug",
+    "root_cause": "Regression re-introducing fault_001 TypeError: 'NoneType' object is not subscriptable",
     "visible_symptoms": [
       "Identical symptoms to fault_001: TypeError at discount['code']",
       "Memory component must retrieve past fix at rank 1 with 50% MTTR reduction"

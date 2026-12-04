@@ -1,0 +1,41 @@
+{
+  "fault_id": "fault_001_bad_deploy",
+  "total_runs": 3,
+  "pass_count": 3,
+  "fail_count": 0,
+  "min_required_passes": 3,
+  "every_failure_has_known_cause": true,
+  "reliability_gate_met": true,
+  "runs": [
+    {
+      "run_index": 1,
+      "incident_id": "inc_20261201_020135_orders_error_spike",
+      "fault_id": "fault_001_bad_deploy",
+      "success": true,
+      "final_state": "Resolved",
+      "verdict": "PASS",
+      "elapsed_seconds": 30.9346,
+      "known_cause": null
+    },
+    {
+      "run_index": 2,
+      "incident_id": "inc_20261201_020206_orders_error_spike",
+      "fault_id": "fault_001_bad_deploy",
+      "success": true,
+      "final_state": "Resolved",
+      "verdict": "PASS",
+      "elapsed_seconds": 29.0048,
+      "known_cause": null
+    },
+    {
+      "run_index": 3,
+      "incident_id": "inc_20261201_020235_orders_error_spike",
+      "fault_id": "fault_001_bad_deploy",
+      "success": true,
+      "final_state": "Resolved",
+      "verdict": "PASS",
+      "elapsed_seconds": 29.533,
+      "known_cause": null
+    }
+  ]
+}

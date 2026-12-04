@@ -3,7 +3,7 @@
   "service": "orders",
   "started_at": "2026-11-23T05:41:56Z",
   "symptoms": [
-    "HTTP 500 error rate spiked to 35% on POST /orders",
+    "HTTP 500 error rate peaked at 81.82% on POST /orders (45 errors of 55 requests)",
     "Gateway returning 500/502 errors on customer checkout flow",
     "Logs show unhandled TypeError at discount['code']"
   ],

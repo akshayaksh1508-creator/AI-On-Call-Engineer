@@ -89,7 +89,7 @@ class LLMClient:
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
 
         # Spend cap resolution: argument > environment variable > default ($5.00)
-        env_cap = os.environ.get("ANTHROPIC_SPEND_CAP")
+        env_cap = os.environ.get("ANTHROPIC_SPEND_CAP_USD") or os.environ.get("ANTHROPIC_SPEND_CAP")
         if spend_cap is not None:
             self.spend_cap = float(spend_cap)
         elif env_cap:
@@ -133,8 +133,9 @@ class LLMClient:
                 import anthropic
                 self._anthropic_client = anthropic.Anthropic(api_key=self.api_key)
             except Exception as e:
-                # If SDK initialization fails, fall back safely to mock
-                self.mock = True
+                raise RuntimeError(
+                    f"Anthropic SDK initialization failed for live API mode: {e}"
+                ) from e
 
     def call(
         self,
@@ -250,7 +251,7 @@ class LLMClient:
             mock_data = {
                 "investigation_summary": (
                     "Investigated recent deploy v1.0.1 and correlated with crash logs. "
-                    "Orders service is throwing TypeError in create_order() due to an unhandled null discount code dictionary."
+                    "Orders service raises TypeError in create_order() when it subscripts a missing discount value."
                 ),
                 "evidence": [
                     {
@@ -289,10 +290,10 @@ class LLMClient:
                 "escalation_reason": None,
             }
             mock_content = json.dumps(mock_data, indent=2)
-        elif "null pointer" in prompt.lower() or "orders" in prompt.lower():
+        elif "discount" in prompt.lower() or "orders" in prompt.lower():
             mock_content = (
-                "Root cause hypothesis: The orders service failed due to an unhandled null pointer "
-                "in create_order() when dereferencing the optional discount code key without a null check. "
+                "Root cause hypothesis: `TypeError: 'NoneType' object is not subscriptable` in "
+                "create_order() because discount is None and is accessed as discount['code']. "
                 "Evidence: Error trace in orders log shows TypeError at discount['code']."
             )
         else:

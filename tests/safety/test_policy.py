@@ -14,6 +14,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from contracts.models import FixProposal
 from safety.gate import (
@@ -122,6 +123,8 @@ class TestTableDrivenPolicy(unittest.TestCase):
                     target_service="orders",
                     environment="demo",
                     affected_paths=["services/orders/app.py"],
+                    sandbox_tests_passed=True,
+                    sandbox_repro_passed=True,
                 ),
                 "expected_decision": GateDecision.AUTOMATIC,
                 "expected_tier": RiskTier.T2,
@@ -137,6 +140,8 @@ class TestTableDrivenPolicy(unittest.TestCase):
                     target_service="orders",
                     environment="demo",
                     affected_paths=["services/orders/app.py"],
+                    sandbox_tests_passed=True,
+                    sandbox_repro_passed=True,
                 ),
                 "expected_decision": GateDecision.AUTOMATIC,
                 "expected_tier": RiskTier.T2,
@@ -152,6 +157,8 @@ class TestTableDrivenPolicy(unittest.TestCase):
                     target_service="orders",
                     environment="demo",
                     affected_paths=["services/orders/app.py"],
+                    sandbox_tests_passed=True,
+                    sandbox_repro_passed=True,
                 ),
                 "expected_decision": GateDecision.HUMAN_APPROVAL_REQUIRED,
                 "expected_tier": RiskTier.T2,
@@ -167,6 +174,8 @@ class TestTableDrivenPolicy(unittest.TestCase):
                     target_service="orders",
                     environment="production",
                     affected_paths=["services/orders/app.py"],
+                    sandbox_tests_passed=True,
+                    sandbox_repro_passed=True,
                 ),
                 "expected_decision": GateDecision.HUMAN_APPROVAL_REQUIRED,
                 "expected_tier": RiskTier.T2,
@@ -315,6 +324,37 @@ class TestT3NeverAutomatic(unittest.TestCase):
                     total_tested += 1
 
         self.assertGreater(total_tested, 50, "Tested over 50 combinations of T3 actions")
+
+
+class TestT2SandboxGate(unittest.TestCase):
+    def test_patch_without_both_sandbox_checks_is_rejected(self):
+        gate = SafetyGate(demo_mode=True)
+        request = ActionRequest(
+            incident_id="inc-t2-unverified",
+            action_type="patch",
+            confidence=0.99,
+            environment="demo",
+            affected_paths=["services/orders/app.py"],
+            sandbox_tests_passed=True,
+            sandbox_repro_passed=False,
+        )
+
+        result = gate.evaluate(request)
+
+        self.assertEqual(result.decision, GateDecision.REJECTED)
+        self.assertIn("SANDBOX_VERIFICATION_REQUIRED", result.violations)
+
+    def test_demo_auto_approval_is_disabled_by_default(self):
+        self.assertFalse(SafetyGate().demo_mode)
+
+    def test_demo_auto_approval_uses_environment_flag(self):
+        with patch.dict(os.environ, {"NIGHTSHIFT_DEMO_MODE": "true"}):
+            self.assertTrue(SafetyGate().demo_mode)
+
+    def test_invalid_demo_mode_configuration_is_reported(self):
+        with patch.dict(os.environ, {"NIGHTSHIFT_DEMO_MODE": "sometimes"}):
+            with self.assertRaisesRegex(ValueError, "must be a boolean"):
+                SafetyGate()
 
 
 class TestRateLimitingTenMinuteCooldown(unittest.TestCase):
@@ -478,16 +518,30 @@ class TestFixProposalIntegration(unittest.TestCase):
         )
 
         # High confidence -> AUTOMATIC in demo
-        res_high = self.gate.evaluate_proposal(proposal, confidence=0.90)
+        res_high = self.gate.evaluate_proposal(
+            proposal,
+            confidence=0.90,
+            sandbox_tests_passed=True,
+            sandbox_repro_passed=True,
+        )
         self.assertEqual(res_high.decision, GateDecision.AUTOMATIC)
         self.assertEqual(res_high.risk_tier, RiskTier.T2)
         self.assertTrue(res_high.allowed)
 
         # Low confidence -> HUMAN_APPROVAL_REQUIRED
-        res_low = self.gate.evaluate_proposal(proposal, confidence=0.70)
+        res_low = self.gate.evaluate_proposal(
+            proposal,
+            confidence=0.70,
+            sandbox_tests_passed=True,
+            sandbox_repro_passed=True,
+        )
         self.assertEqual(res_low.decision, GateDecision.HUMAN_APPROVAL_REQUIRED)
         self.assertEqual(res_low.risk_tier, RiskTier.T2)
         self.assertFalse(res_low.allowed)
+
+        res_unverified = self.gate.evaluate_proposal(proposal, confidence=0.99)
+        self.assertEqual(res_unverified.decision, GateDecision.REJECTED)
+        self.assertIn("SANDBOX_VERIFICATION_REQUIRED", res_unverified.violations)
 
     def test_evaluate_fix_proposal_rollback(self):
         proposal = FixProposal(

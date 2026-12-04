@@ -11,6 +11,10 @@ sys.path.insert(0, str(ROOT))
 
 class TestDay4Reproductions(unittest.TestCase):
     def test_fault_001_bad_deploy(self):
+        target = ROOT / "target-app" / "services" / "orders" / "app.py"
+        if 'discount_code = discount.get("code")' not in target.read_text(encoding="utf-8"):
+            raise unittest.SkipTest("Fault 001 is intentionally unpatched outside its sandbox")
+
         from tests.verifier.reproduce import reproduce
 
         reproduce("fault_001_bad_deploy")

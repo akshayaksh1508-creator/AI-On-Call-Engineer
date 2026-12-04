@@ -5,7 +5,8 @@ from pathlib import Path
 from starlette.testclient import TestClient
 
 from contracts import get_schema
-from contracts.models import VerificationResult
+from contracts.models import Hypothesis, VerificationResult
+from fixer.fixer import Fixer
 from platform_api.app import create_platform_api_app
 
 
@@ -21,19 +22,19 @@ class TestVerifyEndpoint(unittest.TestCase):
         )
         cls.client = TestClient(cls.app)
 
-        # A valid defensive patch for fault_001_bad_deploy
+        # Generate the same defensive candidate used by the fixer, including malformed-input checks.
         target_file = "target-app/services/orders/app.py"
-        cls.good_patch = (
-            f"diff --git a/{target_file} b/{target_file}\n"
-            f"--- a/{target_file}\n+++ b/{target_file}\n"
-            "@@ -87,7 +87,7 @@\n"
-            "         raw_body = {}\n"
-            "     discount = raw_body.get(\"discount\")\n"
-            "     # BUG: Developer assumes discount is always a dict and accesses [\"code\"] directly\n"
-            "-    discount_code = discount[\"code\"]  # Raises TypeError: 'NoneType' object is not subscriptable!\n"
-            "+    discount_code = discount.get(\"code\") if isinstance(discount, dict) else None  # Raises TypeError: 'NoneType' object is not subscriptable!\n"
-            "     if discount_code == \"VIP50\":\n"
-            "         total = round(total * 0.50, 2)\n \n"
+        faulty_source = (
+            cls.repo_root / "faults" / "catalog" / "fault_001_bad_deploy" / "buggy_app.py"
+        ).read_text(encoding="utf-8")
+        cls.good_patch, _ = Fixer(cls.repo_root).generate_candidate_diff(
+            faulty_source,
+            target_file,
+            Hypothesis(
+                cause="TypeError: NoneType discount code is subscripted when discount is absent",
+                category="code",
+                confidence=0.85,
+            ),
         )
         cls.bad_patch = (
             f"diff --git a/{target_file} b/{target_file}\n"
@@ -42,7 +43,7 @@ class TestVerifyEndpoint(unittest.TestCase):
             "         raw_body = {}\n"
             "     discount = raw_body.get(\"discount\")\n"
             "     # BUG: Developer assumes discount is always a dict and accesses [\"code\"] directly\n"
-            "-    discount_code = discount[\"code\"]  # Raises TypeError: 'NoneType' object is not subscriptable!\n"
+            "-    discount_code = discount[\"code\"]\n"
             "+    raise RuntimeError('deliberately broken fix')\n"
             "     if discount_code == \"VIP50\":\n"
             "         total = round(total * 0.50, 2)\n \n"

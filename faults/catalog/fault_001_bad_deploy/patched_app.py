@@ -85,7 +85,12 @@ async def create_order(req: CreateOrderRequest, request: Request) -> OrderRespon
     except Exception:
         raw_body = {}
     discount = raw_body.get("discount")
-    discount_code = discount.get("code") if isinstance(discount, dict) else None
+    if discount is not None and (
+        not isinstance(discount, dict)
+        or not isinstance(discount.get("code"), str)
+    ):
+        raise HTTPException(status_code=422, detail="discount must be an object with a string code")
+    discount_code = discount.get("code") if discount is not None else None
     if discount_code == "VIP50":
         total = round(total * 0.50, 2)
 

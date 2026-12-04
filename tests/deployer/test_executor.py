@@ -36,6 +36,7 @@ from deployer.release_manager import ReleaseManager
 from deployer.runners import NoopRunner
 from safety.gate import ActionRequest, RiskTier
 from verifier.canary import CanaryResult
+from verifier.recovery import ProductionRecoveryChecker
 from verifier.sandbox import SandboxRun
 
 
@@ -66,6 +67,16 @@ def make_test_git_repo(root: Path):
     return repo, shas
 
 
+def fast_recovery_checker():
+    current_time = [1700000000.0]
+    return ProductionRecoveryChecker(
+        required_stable_seconds=10.0,
+        timeout_seconds=15.0,
+        time_fn=lambda: current_time[0],
+        sleep_fn=lambda seconds: current_time.__setitem__(0, current_time[0] + seconds),
+    )
+
+
 class TestActionExecutor(unittest.TestCase):
     """Test suite for Day 6 Task A2 ActionExecutor."""
 
@@ -88,6 +99,50 @@ class TestActionExecutor(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_verify_sandbox_preflight_is_available_and_receipts_pass(self):
+        """A T2 sandbox preflight method is available and records passing receipts."""
+        mock_sandbox = MagicMock()
+        mock_sandbox.verify.return_value = SandboxRun(
+            verification=VerificationResult(
+                tests_passed=True,
+                repro_fixed=True,
+                canary_healthy=False,
+                metric_before=0.20,
+                metric_after=0.20,
+                recovered_at=None,
+                verdict="PASS",
+            ),
+            accepted=True,
+            error=None,
+            reproduction_failed_before=True,
+            unit_test_output="OK",
+            reproduction_output="PASS",
+        )
+        executor = ActionExecutor(
+            repo_root=self.repo,
+            release_manager=self.release_manager,
+            sandbox_verifier=mock_sandbox,
+        )
+        proposal = FixProposal(
+            type="patch",
+            risk_tier="T2",
+            diff="diff --git a/target-app/services/orders/app.py b/target-app/services/orders/app.py",
+            rationale="guard absent discount",
+            expected_metric_effect="error rate drops below 1%",
+            target_service="orders",
+        )
+
+        result = executor.verify_sandbox(
+            proposal,
+            incident_id="inc-preflight",
+            fault_id="fault_001_bad_deploy",
+        )
+
+        self.assertTrue(result.accepted)
+        self.assertTrue(result.verification.tests_passed)
+        self.assertTrue(result.verification.repro_fixed)
+        mock_sandbox.verify.assert_called_once()
 
     def test_01_t1_rollback_executes_directly(self):
         """Exit criterion: A T1 rollback executes directly bypassing sandbox and canary."""
@@ -176,6 +231,7 @@ class TestActionExecutor(unittest.TestCase):
             sandbox_verifier=mock_sandbox,
             canary_verifier=mock_canary,
             deploy_fn=mock_deploy,
+            recovery_checker_factory=fast_recovery_checker,
         )
 
         proposal = FixProposal(
@@ -373,6 +429,7 @@ class TestActionExecutor(unittest.TestCase):
             release_manager=self.release_manager,
             sandbox_verifier=mock_sandbox,
             canary_verifier=mock_canary,
+            recovery_checker_factory=fast_recovery_checker,
         )
 
         request = ActionRequest(

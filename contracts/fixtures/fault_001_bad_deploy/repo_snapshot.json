@@ -4,7 +4,7 @@
       "commit": "c0ffee14a",
       "author": "dev-lead@nightshift.local",
       "date": "2026-11-23 05:40:56 +0000",
-      "message": "Bad deployment: Unhandled null pointer in orders checkout\n\nFaulty commit introducing fault_001_bad_deploy."
+      "message": "Bad deployment: TypeError when subscripting None in orders checkout\n\nFaulty commit introducing fault_001_bad_deploy."
     },
     {
       "commit": "a1b2c3d4e",

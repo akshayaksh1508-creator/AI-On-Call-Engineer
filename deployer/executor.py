@@ -15,6 +15,7 @@ Owner: Person A (Systems & Proof)
 from __future__ import annotations
 
 import logging
+import hashlib
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +27,7 @@ from verifier.canary import CanaryMetrics, CanaryVerifier
 from verifier.engine import FullVerifier
 from verifier.recovery import ProductionRecoveryChecker
 from verifier.rollback import AutoRollbackGuard
-from verifier.sandbox import SandboxVerifier
+from verifier.sandbox import SandboxRun, SandboxVerifier
 
 logger = logging.getLogger("nightshift.deployer.executor")
 
@@ -63,12 +64,16 @@ class ActionExecutor:
         deploy_fn: Optional[Callable[..., Any]] = None,
         rollback_fn: Optional[Callable[..., Any]] = None,
         metrics_query_fn: Optional[Callable[[str], float]] = None,
+        recovery_checker_factory: Optional[Callable[[], ProductionRecoveryChecker]] = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.release_manager = release_manager
         self.deploy_fn = deploy_fn or (release_manager.deploy if release_manager else None)
         self.rollback_fn = rollback_fn or (release_manager.rollback if release_manager else None)
         self.metrics_query_fn = metrics_query_fn
+        self.recovery_checker_factory = recovery_checker_factory or (
+            lambda: ProductionRecoveryChecker(required_stable_seconds=10.0)
+        )
 
         # Verifiers
         if full_verifier is not None:
@@ -84,6 +89,81 @@ class ActionExecutor:
                 metrics_query_fn=self.metrics_query_fn,
                 release_manager=self.release_manager,
             )
+
+        self._verified_sandbox_runs: Dict[tuple[str, str, str, str], SandboxRun] = {}
+
+    def verify_sandbox(
+        self,
+        action: Union[FixProposal, Any, Dict[str, Any]],
+        *,
+        incident_id: str,
+        fault_id: str,
+        target_file: Optional[str] = None,
+        faulty_file: Optional[str] = None,
+        reproduction_command: Optional[Sequence[str]] = None,
+        test_command: Optional[Sequence[str]] = None,
+    ) -> SandboxRun:
+        """Verify a T2 patch before approval and reuse its receipt during execution."""
+        action_type, risk_tier, service, diff, _ = self._extract_action_props(action)
+        if action_type != "patch" and risk_tier != "T2":
+            raise ValueError("Sandbox preflight is only valid for T2 patch actions")
+
+        sandbox_run = self._run_sandbox(
+            diff=diff,
+            service=service,
+            incident_id=incident_id,
+            fault_id=fault_id,
+            target_file=target_file,
+            faulty_file=faulty_file,
+            reproduction_command=reproduction_command,
+            test_command=test_command,
+        )
+        if (
+            sandbox_run.accepted
+            and sandbox_run.verification.tests_passed
+            and sandbox_run.verification.repro_fixed
+        ):
+            self._verified_sandbox_runs[self._sandbox_key(incident_id, fault_id, service, diff)] = sandbox_run
+        return sandbox_run
+
+    @staticmethod
+    def _sandbox_key(
+        incident_id: str,
+        fault_id: str,
+        service: str,
+        diff: str,
+    ) -> tuple[str, str, str, str]:
+        patch_digest = hashlib.sha256(diff.encode("utf-8")).hexdigest()
+        return incident_id, fault_id, service, patch_digest
+
+    def _run_sandbox(
+        self,
+        *,
+        diff: str,
+        service: str,
+        incident_id: str,
+        fault_id: str,
+        target_file: Optional[str],
+        faulty_file: Optional[str],
+        reproduction_command: Optional[Sequence[str]],
+        test_command: Optional[Sequence[str]],
+    ) -> SandboxRun:
+        actual_target_file = target_file or f"target-app/services/{service}/app.py"
+        actual_faulty_file = faulty_file or f"faults/catalog/{fault_id}/buggy_app.py"
+        actual_repro_cmd = reproduction_command or ["python", "tests/verifier/reproduce.py", fault_id]
+        actual_test_cmd = test_command or [
+            "python", "-m", "pytest", "-q",
+            f"tests/verifier/test_reproductions.py::TestDay4Reproductions::test_{fault_id}",
+        ]
+        resolved_faulty_file = actual_faulty_file if (self.repo_root / actual_faulty_file).exists() else None
+        return self.sandbox_verifier.verify(
+            incident_id=incident_id,
+            patch=diff,
+            target_file=actual_target_file,
+            faulty_file=resolved_faulty_file,
+            reproduction_command=actual_repro_cmd,
+            test_command=actual_test_cmd,
+        )
 
     def execute(
         self,
@@ -290,30 +370,26 @@ class ActionExecutor:
         stages_executed: List[str] = []
         stage_details: Dict[str, Any] = {}
 
-        actual_target_file = target_file or f"target-app/services/{service}/app.py"
-        actual_faulty_file = faulty_file or f"faults/catalog/{fault_id}/buggy_app.py"
-        actual_repro_cmd = reproduction_command or ["python", "tests/verifier/reproduce.py", fault_id]
-        actual_test_cmd = test_command or [
-            "python", "-m", "pytest", "-q",
-            f"tests/verifier/test_reproductions.py::TestDay4Reproductions::test_{fault_id}",
-        ]
-
         # -------------------------------------------------------------
         # STAGE 1: Sandbox Verification
         # -------------------------------------------------------------
         stages_executed.append("sandbox")
-        resolved_faulty_file = (
-            actual_faulty_file if (self.repo_root / actual_faulty_file).exists() else None
-        )
         try:
-            sandbox_run = self.sandbox_verifier.verify(
-                incident_id=incident_id,
-                patch=diff,
-                target_file=actual_target_file,
-                faulty_file=resolved_faulty_file,
-                reproduction_command=actual_repro_cmd,
-                test_command=actual_test_cmd,
+            sandbox_run = self._verified_sandbox_runs.pop(
+                self._sandbox_key(incident_id, fault_id, service, diff),
+                None,
             )
+            if sandbox_run is None:
+                sandbox_run = self._run_sandbox(
+                    diff=diff,
+                    service=service,
+                    incident_id=incident_id,
+                    fault_id=fault_id,
+                    target_file=target_file,
+                    faulty_file=faulty_file,
+                    reproduction_command=reproduction_command,
+                    test_command=test_command,
+                )
             stage_details["sandbox"] = {
                 "accepted": sandbox_run.accepted,
                 "tests_passed": sandbox_run.verification.tests_passed,
@@ -453,6 +529,27 @@ class ActionExecutor:
                 )
 
         # Evaluate post-promotion health & Auto-Rollback guard
+        if self.metrics_query_fn is None and post_promotion_error_rate is None:
+            duration = time.time() - start_time
+            message = "Cannot declare recovery: no live production metrics query is configured"
+            stage_details["recovery"] = {
+                "recovered": False,
+                "samples_count": 0,
+                "reason": message,
+            }
+            return ExecutionResult(
+                success=False,
+                action_type="patch",
+                risk_tier="T2",
+                service=service,
+                stages_executed=stages_executed,
+                failed_stage="promote",
+                aborted=True,
+                message=message,
+                duration_seconds=round(duration, 4),
+                stage_details=stage_details,
+            )
+
         metric_before = self._query_error_rate(service, default=0.20)
         current_after = (
             post_promotion_error_rate
@@ -501,8 +598,51 @@ class ActionExecutor:
                 stage_details=stage_details,
             )
 
-        # Successfully recovered!
-        recovered_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        metric_sampler = (
+            (lambda: float(post_promotion_error_rate))
+            if post_promotion_error_rate is not None
+            else lambda: self.metrics_query_fn(service)
+        )
+        recovery = self.recovery_checker_factory().watch(metric_sampler)
+        stage_details["recovery"] = {
+            "recovered": recovery.recovered,
+            "samples_count": recovery.samples_count,
+            "stable_duration_seconds": recovery.stable_duration_seconds,
+            "final_error_rate": recovery.final_error_rate,
+            "reason": recovery.reason,
+            "simulated": post_promotion_error_rate is not None,
+            "samples": [
+                {"timestamp": sample.timestamp, "error_rate": sample.error_rate}
+                for sample in recovery.history
+            ],
+        }
+        if not recovery.recovered:
+            duration = time.time() - start_time
+            partial_verification = VerificationResult(
+                tests_passed=True,
+                repro_fixed=True,
+                canary_healthy=True,
+                metric_before=metric_before,
+                metric_after=recovery.final_error_rate,
+                recovered_at=None,
+                verdict="FAIL",
+            )
+            return ExecutionResult(
+                success=False,
+                action_type="patch",
+                risk_tier="T2",
+                service=service,
+                stages_executed=stages_executed,
+                failed_stage="promote",
+                aborted=True,
+                verification=partial_verification,
+                message=f"Production recovery was not confirmed: {recovery.reason}",
+                duration_seconds=round(duration, 4),
+                stage_details=stage_details,
+            )
+
+        # Report recovery only after the healthy sampling window has completed.
+        recovered_iso = recovery.confirmed_at
         duration = time.time() - start_time
         final_verification = VerificationResult(
             tests_passed=True,
@@ -558,6 +698,6 @@ class ActionExecutor:
         if self.metrics_query_fn is not None:
             try:
                 return float(self.metrics_query_fn(service))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Metrics query failed for %s: %s", service, exc)
         return default

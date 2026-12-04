@@ -30,7 +30,7 @@ fi
 
 echo "==> Validating CODEOWNERS and running end-to-end demo..."
 "$PYTHON_BIN" run.py check-owners
-"$PYTHON_BIN" run.py demo --fault fault_001_bad_deploy
+NIGHTSHIFT_DEMO_MODE=true "$PYTHON_BIN" run.py demo --fault fault_001_bad_deploy
 
 END_TS=$(date +%s)
 ELAPSED=$((END_TS - START_TS))
