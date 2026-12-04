@@ -110,6 +110,7 @@ class DashboardState:
     evidence_validation_errors: List[str] = field(default_factory=list)
     traffic_mode: str = "seeded"
     traffic_seed: Optional[int] = None
+    environment_mode: str = "production"
     _run_start_mono: float = 0.0
     _active_run_id: int = 0
     _last_received_at: float = 0.0
@@ -139,6 +140,7 @@ class DashboardState:
         self._last_received_at = 0.0
         self.traffic_mode = "seeded"
         self.traffic_seed = None
+        self.environment_mode = "production"
 
     def add_evidence(
         self,
@@ -275,6 +277,7 @@ class DashboardState:
             "evidence_validation_errors": list(self.evidence_validation_errors),
             "traffic_mode": self.traffic_mode,
             "traffic_seed": self.traffic_seed,
+            "environment_mode": self.environment_mode,
         }
 
 
@@ -817,6 +820,8 @@ def _run_fault_into_state(
     traffic_mode, traffic_seed = _get_traffic_config()
     state.traffic_mode = traffic_mode
     state.traffic_seed = traffic_seed
+    demo_mode = os.environ.get("NIGHTSHIFT_DEMO_MODE", "false").strip().lower()
+    state.environment_mode = "demo" if demo_mode in {"1", "true", "yes", "on"} else "production"
     if traffic_mode == "live":
         live_samples = _live_metric_samples(traffic_seed)
         baseline = live_samples[0]
@@ -1703,6 +1708,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span class="pill" id="verdict-badge">&#10004; Verdict: None yet</span>
       <span class="pill" id="mode-badge">&#9881; Mode: None yet</span>
       <span class="pill" id="traffic-badge">&#127922; Seeded scenario (deterministic)</span>
+      <span class="pill" id="environment-badge">&#9881; Environment: production</span>
       <span class="pill" id="cost-badge">&#129689; Cost: $0.0000</span>
       <span class="pill" id="ground-truth-badge" style="display:none;">&#127919; Ground Truth: --</span>
       <a class="pill" href="/final-results" onclick="event.preventDefault(); switchView('analytics');">&#128202; Final Benchmark</a>
@@ -2190,6 +2196,8 @@ async function refreshState() {
     ? `Live traffic${st.traffic_seed !== null && st.traffic_seed !== undefined ? ` (seed ${st.traffic_seed})` : ""}`
     : "Seeded scenario (deterministic)";
   document.getElementById("traffic-badge").innerHTML = `&#127922; ${trafficLabel}`;
+  const environmentLabel = st.environment_mode === "demo" ? "demo" : "production";
+  document.getElementById("environment-badge").innerHTML = `&#9881; Environment: ${environmentLabel}`;
   const costLabel = st.execution_mode === "Heuristic Baseline" && st.cost_usd === 0
     ? "$0.0000 (heuristic baseline)"
     : `$${st.cost_usd.toFixed(4)}${st.tokens ? ` (${st.tokens} tok)` : ""}`;

@@ -154,9 +154,17 @@ def cmd_demo(args: argparse.Namespace) -> int:
 
     print(f"==> [DEMO] Triggering autonomous incident resolution for fault '{fault_id}'...")
 
-    from orchestrator.engine import OrchestratorEngine
-    engine = OrchestratorEngine(repo_root=ROOT_DIR)
-    result = engine.run_demo(fault_id=fault_id)
+    previous_demo_mode = os.environ.get("NIGHTSHIFT_DEMO_MODE")
+    os.environ["NIGHTSHIFT_DEMO_MODE"] = "true"
+    try:
+        from orchestrator.engine import OrchestratorEngine
+        engine = OrchestratorEngine(repo_root=ROOT_DIR)
+        result = engine.run_demo(fault_id=fault_id)
+    finally:
+        if previous_demo_mode is None:
+            os.environ.pop("NIGHTSHIFT_DEMO_MODE", None)
+        else:
+            os.environ["NIGHTSHIFT_DEMO_MODE"] = previous_demo_mode
 
     print("\n" + "=" * 70)
     print("NIGHTSHIFT AUTONOMOUS INCIDENT DEMO COMPLETED")

@@ -81,6 +81,7 @@ class TestWebControls(unittest.TestCase):
             live_state = self.client.get("/api/state").json()
             self.assertEqual(live_state["traffic_mode"], "live")
             self.assertEqual(live_state["traffic_seed"], 12345)
+            self.assertEqual(live_state["environment_mode"], "demo")
 
             html = self.client.get("/").text
             self.assertIn("Seeded scenario (deterministic)", html)

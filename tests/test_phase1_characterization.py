@@ -1,4 +1,7 @@
 import unittest
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from dashboard.app import DashboardState
 from contracts.models import FixProposal
@@ -11,6 +14,40 @@ def submit(hypotheses):
 
 
 class TestPhase1Characterization(unittest.TestCase):
+    def test_demo_command_sets_demo_mode_and_restores_existing_value(self):
+        import run as run_module
+
+        previous = os.environ.pop("NIGHTSHIFT_DEMO_MODE", None)
+        try:
+            observed = {}
+
+            class MockEngine:
+                def __init__(self, **_kwargs):
+                    pass
+
+                def run_demo(self, fault_id):
+                    observed["mode"] = os.environ.get("NIGHTSHIFT_DEMO_MODE")
+                    observed["fault"] = fault_id
+                    return SimpleNamespace(
+                        incident_id="inc",
+                        fault_id=fault_id,
+                        final_state=SimpleNamespace(value="Resolved"),
+                        success=True,
+                        pr_url=None,
+                        verification=None,
+                        run_record=None,
+                    )
+
+            with patch("orchestrator.engine.OrchestratorEngine", MockEngine):
+                result = run_module.cmd_demo(SimpleNamespace(fault="1"))
+
+            self.assertEqual(result, 0)
+            self.assertEqual(observed["mode"], "true")
+            self.assertEqual(observed["fault"], "fault_001_bad_deploy")
+            self.assertIsNone(os.environ.get("NIGHTSHIFT_DEMO_MODE"))
+        finally:
+            if previous is not None:
+                os.environ["NIGHTSHIFT_DEMO_MODE"] = previous
     def test_t2_production_patch_defaults_to_human_approval(self):
         gate = SafetyGate(demo_mode=False)
         proposal = FixProposal(

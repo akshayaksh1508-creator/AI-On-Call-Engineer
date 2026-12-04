@@ -49,7 +49,7 @@ demo:
 		exit 1; \
 	fi
 	@echo "==> Injecting fault: $(FAULT)"
-	$(PYTHON) run.py demo --fault $(FAULT)
+	NIGHTSHIFT_DEMO_MODE=true $(PYTHON) run.py demo --fault $(FAULT)
 
 reset:
 	@echo "==> Resetting NightShift environment..."
