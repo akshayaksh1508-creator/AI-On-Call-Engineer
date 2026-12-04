@@ -178,6 +178,25 @@ class TestWebControls(unittest.TestCase):
         self.assertIn("Math.min(100", self.client.get("/").text)
         self.assertIn("white-space: pre-wrap", self.client.get("/").text)
 
+    def test_fixture_buggy_source_has_no_exception_hint_comment(self):
+        buggy_path = REPO_ROOT / "faults" / "catalog" / "fault_001_bad_deploy" / "buggy_app.py"
+        source = buggy_path.read_text(encoding="utf-8")
+        self.assertNotIn("Raises TypeError:", source)
+
+        context = _build_pre_llm_context(
+            REPO_ROOT,
+            "fault_001_bad_deploy",
+            "orders",
+            {"culprit_change": "dep_20261122_v1.0.1"},
+        )
+        self.assertTrue(context["has_log_evidence"])
+        self.assertTrue(context["has_metric_evidence"])
+        self.assertTrue(context["has_change_evidence"])
+        self.assertIn(
+            "TypeError: 'NoneType' object is not subscriptable",
+            "\n".join(context["log_lines"]),
+        )
+
     def test_live_source_change_alters_diagnosis(self):
         buggy_path = REPO_ROOT / "faults" / "catalog" / "fault_001_bad_deploy" / "buggy_app.py"
         original = buggy_path.read_text(encoding="utf-8")
@@ -433,6 +452,14 @@ class TestWebControls(unittest.TestCase):
         ]
         self.assertTrue(chart_samples)
         self.assertTrue(all(point.get("measured") is False for point in chart_samples))
+        self.assertFalse(any(
+            point.get("marker") in ("Fix promoted", "Recovered")
+            for point in state["metric_series"]
+        ))
+        self.assertIn(
+            "Escalated, awaiting human approval",
+            self.client.get("/").text,
+        )
         metrics_trace = next(item for item in state["trace"] if item["tool_name"] == "query_metrics")
         self.assertIn("No fixture metric samples", metrics_trace["tool_output"])
         logs_trace = next(item for item in state["trace"] if item["tool_name"] == "query_logs")

@@ -1,4 +1,4 @@
-"""Orders Service - Faulty v1.0.1 with VIP Discount Null Pointer Dereference."""
+"""Orders Service - Faulty v1.0.1 with a NoneType subscripting TypeError."""
 
 import os
 import sys
@@ -80,14 +80,14 @@ async def create_order(req: CreateOrderRequest, request: Request) -> OrderRespon
     )
 
     # --- VIP discount code feature (v1.0.1 BUGGY DEPLOYMENT) ---
-    # Culprit Commit: c0ffee14a - Unhandled Null Pointer Dereference
+    # Culprit Commit: c0ffee14a - TypeError: 'NoneType' object is not subscriptable
     try:
         raw_body = await request.json()
     except Exception:
         raw_body = {}
     discount = raw_body.get("discount")
     # BUG: Developer assumes discount is always a dict and accesses ["code"] directly
-    discount_code = discount["code"]  # Raises TypeError: 'NoneType' object is not subscriptable!
+    discount_code = discount["code"]
     if discount_code == "VIP50":
         total = round(total * 0.50, 2)
 

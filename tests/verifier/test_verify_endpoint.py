@@ -43,7 +43,7 @@ class TestVerifyEndpoint(unittest.TestCase):
             "         raw_body = {}\n"
             "     discount = raw_body.get(\"discount\")\n"
             "     # BUG: Developer assumes discount is always a dict and accesses [\"code\"] directly\n"
-            "-    discount_code = discount[\"code\"]  # Raises TypeError: 'NoneType' object is not subscriptable!\n"
+            "-    discount_code = discount[\"code\"]\n"
             "+    raise RuntimeError('deliberately broken fix')\n"
             "     if discount_code == \"VIP50\":\n"
             "         total = round(total * 0.50, 2)\n \n"
