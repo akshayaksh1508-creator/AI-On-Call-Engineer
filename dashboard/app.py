@@ -114,6 +114,7 @@ class DashboardState:
     _run_start_mono: float = 0.0
     _active_run_id: int = 0
     _last_received_at: float = 0.0
+    _last_elapsed_s: Optional[float] = None
 
     def start_new_run(self, *, incident_id: str, service: str) -> int:
         self._active_run_id += 1
@@ -138,6 +139,7 @@ class DashboardState:
         self.remediation_record = None
         self.evidence_validation_errors.clear()
         self._last_received_at = 0.0
+        self._last_elapsed_s = None
         self.traffic_mode = "seeded"
         self.traffic_seed = None
         self.environment_mode = "production"
@@ -183,9 +185,23 @@ class DashboardState:
 
         self.incident_id = ev.incident_id
 
+        elapsed_s = None
+        if ev.elapsed_s is not None:
+            incoming_elapsed = float(ev.elapsed_s)
+            if self._last_elapsed_s is not None and incoming_elapsed <= self._last_elapsed_s:
+                # Source-side rounding can collapse adjacent measurements onto
+                # the same millisecond. Advance by only 1 ms to preserve order.
+                incoming_elapsed = self._last_elapsed_s + 0.001
+            elapsed_s = round(incoming_elapsed, 3)
+            # Compare the serialized precision too: floating-point rounding can
+            # otherwise still produce a duplicate displayed value.
+            if self._last_elapsed_s is not None and elapsed_s <= self._last_elapsed_s:
+                elapsed_s = round(self._last_elapsed_s + 0.001, 3)
+            self._last_elapsed_s = elapsed_s
+
         timeline_item = {
             "timestamp": ts,
-            "elapsed_s": round(float(ev.elapsed_s), 3) if ev.elapsed_s is not None else None,
+            "elapsed_s": elapsed_s,
             "stage": ev.stage,
             "message": ev.message,
             "evidence_id": ev.evidence_id,
