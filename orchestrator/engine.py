@@ -444,26 +444,26 @@ class OrchestratorEngine:
             in cited_ids
         ]
 
-        def field(item: Any, name: str) -> str:
+        def get_field(item: Any, name: str) -> str:
             value = item.get(name, "") if isinstance(item, dict) else getattr(item, name, "")
             return str(value)
 
-        log_items = [item for item in cited if field(item, "type") == "log"]
-        metric_items = [item for item in cited if field(item, "type") == "metric"]
+        log_items = [item for item in cited if get_field(item, "type") == "log"]
+        metric_items = [item for item in cited if get_field(item, "type") == "metric"]
         changes = []
         recent_changes = set(incident.recent_changes)
         for item in cited:
-            if field(item, "type") not in {"commit", "config"}:
+            if get_field(item, "type") not in {"commit", "config"}:
                 continue
-            ref = field(item, "ref")
-            excerpt = field(item, "excerpt")
+            ref = get_field(item, "ref")
+            excerpt = get_field(item, "excerpt")
             if ref in recent_changes or ref == hypothesis.culprit_change or any(
                 recent in excerpt for recent in recent_changes
             ):
                 changes.append(
                     {
                         "id": hypothesis.culprit_change or ref,
-                        "timestamp": field(item, "ts"),
+                        "timestamp": get_field(item, "ts"),
                     }
                 )
 
@@ -484,7 +484,7 @@ class OrchestratorEngine:
             for path in (source_path, fixture_dir / "buggy_app.py")
             if path.exists()
         ]
-        log_text = "\n".join(field(item, "excerpt") for item in log_items)
+        log_text = "\n".join(get_field(item, "excerpt") for item in log_items)
         error_matches_code_path = (
             "'NoneType' object is not subscriptable" in log_text
             and any('discount["code"]' in source_text for source_text in source_texts)
