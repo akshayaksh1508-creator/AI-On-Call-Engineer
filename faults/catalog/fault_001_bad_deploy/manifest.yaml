@@ -1,5 +1,5 @@
 fault_id: fault_001_bad_deploy
-title: "Bad deployment: Unhandled null pointer in orders checkout"
+title: "Bad deployment: TypeError when subscripting None in orders checkout"
 category: code
 difficulty: easy
 target_service: orders
@@ -8,7 +8,7 @@ culprit_change: dep_20261122_v1.0.1
 culprit_commit: c0ffee14a
 root_cause: "TypeError: 'NoneType' object is not subscriptable when order payload lacks a discount key in create_order()"
 visible_symptoms:
-  - "HTTP 500 error rate spiked to 35% on POST /orders"
+  - "HTTP 500 error rate peaked at 81.82% on POST /orders (45 errors of 55 requests)"
   - "Gateway returning 500/502 errors on customer checkout flow"
   - "Logs show unhandled TypeError at discount['code']"
 expected_fix_type: patch
@@ -19,6 +19,11 @@ faulty_version: v1.0.1
 suggested_patch: |
   --- a/target-app/services/orders/app.py
   +++ b/target-app/services/orders/app.py
-  @@ -82,2 +82,2 @@
+  @@ -82,1 +82,6 @@
   -    discount_code = discount["code"]
-  +    discount_code = discount.get("code") if isinstance(discount, dict) else None
+  +    if discount is not None and (
+  +        not isinstance(discount, dict)
+  +        or not isinstance(discount.get("code"), str)
+  +    ):
+  +        raise HTTPException(status_code=422, detail="discount must be an object with a string code")
+  +    discount_code = discount.get("code") if discount is not None else None

@@ -40,8 +40,20 @@ Write-Host "==> Validating CODEOWNERS and running end-to-end demo..."
 python run.py check-owners
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-python run.py demo --fault fault_001_bad_deploy
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$PreviousDemoMode = $env:NIGHTSHIFT_DEMO_MODE
+$DemoExitCode = 1
+try {
+    $env:NIGHTSHIFT_DEMO_MODE = "true"
+    python run.py demo --fault fault_001_bad_deploy
+    $DemoExitCode = $LASTEXITCODE
+} finally {
+    if ($null -eq $PreviousDemoMode) {
+        Remove-Item Env:\NIGHTSHIFT_DEMO_MODE -ErrorAction SilentlyContinue
+    } else {
+        $env:NIGHTSHIFT_DEMO_MODE = $PreviousDemoMode
+    }
+}
+if ($DemoExitCode -ne 0) { exit $DemoExitCode }
 
 $Elapsed = ((Get-Date) - $Start).TotalSeconds
 Write-Host ("==> [NightShift Setup] Completed in {0:N1}s (limit: 900s / 15 minutes)." -f $Elapsed)

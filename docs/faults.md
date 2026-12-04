@@ -3,7 +3,7 @@
 **Document Version:** 1.0.0  
 **Owner:** Person B (Brain & Trust)  
 **Reviewer:** Person A (Systems & Proof)  
-**Standard:** AI On-Call Engineer Architecture and 12-Day Execution Plan (Section 8 & Section 14, Task B2)
+**Standard:** [Architecture and execution plan](ARCHITECTURE.md) (Sections 8 and 14)
 
 ---
 
@@ -14,7 +14,7 @@ This catalogue defines the 25 benchmark incident scenarios for the NightShift au
 ### Category Distribution
 | Category | ID Range | Target Count | Description |
 | :--- | :--- | :--- | :--- |
-| **Code Bug in Deploy** | `fault_001` - `fault_008` | 8 | Real code defects introduced in deployments (null pointer, off-by-one, bad parser, unhandled exceptions) |
+| **Code Bug in Deploy** | `fault_001` - `fault_008` | 8 | Real code defects introduced in deployments (NoneType subscripting, off-by-one, bad parser, unhandled exceptions) |
 | **Config & Environment** | `fault_009` - `fault_012` | 4 | Misconfigured environment variables, bad pool parameters, expired credentials, broken flags |
 | **Resource & Infrastructure** | `fault_013` - `fault_016` | 4 | Resource exhaustion: connection pool leaks, memory leaks, disk saturation, missing database index |
 | **Cross-Service Cascade** | `fault_017` - `fault_020` | 4 | Multi-hop incidents: symptom appears in Gateway, root cause lies 2 hops downstream in Payments or DB |
@@ -32,17 +32,17 @@ This catalogue defines the 25 benchmark incident scenarios for the NightShift au
 ## 2. Category I: Code Bugs in Deployment (Faults 001 - 008)
 
 ### `fault_001_bad_deploy`
-- **Title:** Unhandled null pointer in orders checkout VIP discount handler
+- **Title:** TypeError when `None` is subscripted in orders checkout discount handler
 - **Category:** `code`
 - **Target Service:** `orders`
 - **Difficulty:** `easy`
-- **Culprit Change:** `dep_20261122_v1.0.1` (commit `c0ffee14a`)
+- **Culprit Change:** `dep_20261122_v1.0.1` (demo fault injection identifier `c0ffee14a`; not a real Git commit)
 - **Visible Symptoms:**
   - `POST /orders` error rate spikes from 0% to >30% within 30 seconds of deployment.
   - Gateway returns HTTP 500 / 502 for checkout requests.
   - Orders log shows `TypeError: 'NoneType' object is not subscriptable` at `discount['code']`.
 - **Root Cause:** In `create_order()`, developer accessed `discount["code"]` assuming `discount` is always a dictionary, but normal orders without promo codes have `discount=None`.
-- **Expected Fix:** Add defensive null check: `discount_code = discount.get("code") if isinstance(discount, dict) else None` or rollback to `v1.0.0`.
+- **Expected Fix:** Allow an absent optional discount, but reject malformed non-object discounts or non-string codes with HTTP 422; alternatively roll back to `v1.0.0`.
 - **Expected Fix Type:** `patch` (or `rollback`)
 - **Risk Tier:** `T2`
 
@@ -364,14 +364,14 @@ This catalogue defines the 25 benchmark incident scenarios for the NightShift au
 - **Risk Tier:** `T2`
 
 ### `fault_023_repeated_incident_memory_test`
-- **Title:** Repeated VIP discount null pointer incident for memory benchmark
+- **Title:** Repeated VIP discount `NoneType` subscripting incident for memory benchmark
 - **Category:** `stretch`
 - **Target Service:** `orders`
 - **Difficulty:** `easy`
 - **Culprit Change:** `dep_20261123_v1.0.17` (commit `b3d5f7a9`)
 - **Visible Symptoms:**
   - Identical symptoms to `fault_001_bad_deploy`: `TypeError: 'NoneType' object is not subscriptable` in orders discount check.
-- **Root Cause:** Regression deploy re-introducing identical null pointer bug from `fault_001`.
+- **Root Cause:** Regression deploy re-introducing the `TypeError: 'NoneType' object is not subscriptable` from `fault_001`.
 - **Benchmark Objective:** Demonstrates Person B memory component. Agent should query `search_past_incidents()`, find `inc_20261122_001` at rank 1, and produce verified fix in <30 seconds (50% reduction in MTTR vs first occurrence).
 - **Expected Fix:** Apply defensive null check retrieved directly from past incident solution.
 - **Expected Fix Type:** `patch`
@@ -411,7 +411,7 @@ This catalogue defines the 25 benchmark incident scenarios for the NightShift au
 
 | ID | Title | Category | Service | Difficulty | Fix Type | Tier |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `fault_001` | Bad Deploy: VIP Discount Null Pointer | Code | orders | Easy | Patch | T2 |
+| `fault_001` | TypeError when subscripting None in VIP discount handling | Code | orders | Easy | Patch | T2 |
 | `fault_002` | Off-by-One Pagination Index Error | Code | orders | Easy | Patch | T2 |
 | `fault_003` | Wrong Status Code 200 on Decline | Code | payments | Medium | Patch | T2 |
 | `fault_004` | Strict ISO Parser Rejects Zulu Timestamps | Code | gateway | Easy | Patch | T2 |

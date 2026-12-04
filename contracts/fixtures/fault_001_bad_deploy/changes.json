@@ -7,7 +7,7 @@
     "git_commit": "c0ffee14a",
     "git_branch": "main",
     "author": "dev-lead@nightshift.local",
-    "message": "Bad deployment: Unhandled null pointer in orders checkout",
+    "message": "Bad deployment: TypeError when subscripting None in orders checkout",
     "config_diff": null
   },
   {

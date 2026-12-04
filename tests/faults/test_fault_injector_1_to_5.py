@@ -110,7 +110,7 @@ class TestFaultInjector1To5(unittest.TestCase):
             self.assertIn(expected, discovered_ids)
 
     def test_03_fault_001_lifecycle(self):
-        """Fault 1 (VIP discount null pointer) apply, symptom, revert, and patch."""
+        """Fault 1 (VIP discount NoneType subscripting) apply, symptom, revert, and patch."""
         # 1. Apply
         res = injector.apply("fault_001_bad_deploy")
         self.assertEqual(res["status"], "applied")

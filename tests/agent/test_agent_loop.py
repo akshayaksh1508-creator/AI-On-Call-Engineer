@@ -48,7 +48,7 @@ def make_mock_response(
 
 
 VALID_DIAGNOSIS_JSON = json.dumps({
-    "investigation_summary": "Identified null pointer in discount calculation following deployment v1.0.1.",
+    "investigation_summary": "Identified TypeError: 'NoneType' object is not subscriptable in discount calculation following deployment v1.0.1.",
     "evidence": [
         {
             "id": "ev_log_001",

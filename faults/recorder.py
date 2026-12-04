@@ -94,10 +94,10 @@ PAST_INCIDENTS_CATALOG: Dict[str, List[Dict[str, Any]]] = {
         {
             "id": "inc_20261015_004",
             "service": "orders",
-            "title": "Null pointer in orders service discount calculation",
+            "title": "TypeError when subscripting None in orders discount calculation",
             "symptoms": ["500 error spike on POST /orders following promo release"],
             "root_cause": "Optional discount field accessed without null check in request dictionary",
-            "resolution": "Safely dereference discount dictionary using request.get('discount', {}) or check if discount is None before indexing",
+            "resolution": "Treat non-dictionary discount values as no discount before reading the optional code",
             "culprit_commit": "e8d9f10a",
             "risk_tier": "T2",
         },

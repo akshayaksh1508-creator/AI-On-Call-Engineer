@@ -1,0 +1,30 @@
+{
+  "fault_id": "fault_001_bad_deploy",
+  "execution_mode": "offline fixture, normal dashboard timing",
+  "measurement": "Elapsed seconds from dashboard run start to RCA timeline event; includes the intentional 20-second detection confirmation window.",
+  "run_count": 3,
+  "resolved_count": 3,
+  "rca_elapsed_seconds": [
+    20.032,
+    20.031,
+    20.032
+  ],
+  "median_rca_elapsed_seconds": 20.032,
+  "runs": [
+    {
+      "incident_id": "inc_211907_orders_error_spike",
+      "rca_elapsed_seconds": 20.032,
+      "final_state": "Resolved"
+    },
+    {
+      "incident_id": "inc_211954_orders_error_spike",
+      "rca_elapsed_seconds": 20.031,
+      "final_state": "Resolved"
+    },
+    {
+      "incident_id": "inc_212042_orders_error_spike",
+      "rca_elapsed_seconds": 20.032,
+      "final_state": "Resolved"
+    }
+  ]
+}

@@ -42,29 +42,47 @@ def reproduce(fault_id: str) -> None:
         class FakeRequest:
             state = SimpleNamespace(trace_id="day4-reproduction")
 
-            @staticmethod
-            async def json():
-                return {"customer_id": "repro", "item": "item", "quantity": 1, "price": 5}
+            def __init__(self, body):
+                self.body = body
+
+            async def json(self):
+                return self.body
 
         original_client = orders.httpx.AsyncClient
         original_save = orders.db.save_order
         orders.httpx.AsyncClient = AsyncClient
         orders.db.save_order = lambda _order: None
         try:
-            request = FakeRequest()
-            coroutine = orders.create_order(
-                orders.CreateOrderRequest(customer_id="repro", item="item", quantity=1, price=5),
-                request,
-            )
-            try:
-                coroutine.send(None)
-            except StopIteration as completed:
-                response = completed.value
-            else:
-                raise RuntimeError("reproduction unexpectedly performed asynchronous I/O")
-            assert response.status == "CONFIRMED"
-        except TypeError as exc:
-            raise AssertionError("missing optional discount crashed order creation") from exc
+            for discount in (None, {"code": "VIP50"}):
+                request = FakeRequest({"discount": discount})
+                coroutine = orders.create_order(
+                    orders.CreateOrderRequest(customer_id="repro", item="item", quantity=1, price=5),
+                    request,
+                )
+                try:
+                    coroutine.send(None)
+                except StopIteration as completed:
+                    response = completed.value
+                else:
+                    raise RuntimeError("reproduction unexpectedly performed asynchronous I/O")
+                assert response.status == "CONFIRMED"
+                assert response.total == (2.5 if discount else 5)
+
+            for discount in ([], "malformed", {"code": 7}, {}):
+                request = FakeRequest({"discount": discount})
+                coroutine = orders.create_order(
+                    orders.CreateOrderRequest(customer_id="repro", item="item", quantity=1, price=5),
+                    request,
+                )
+                try:
+                    coroutine.send(None)
+                except Exception as exc:
+                    from fastapi import HTTPException
+
+                    assert isinstance(exc, HTTPException)
+                    assert exc.status_code == 422
+                else:
+                    raise AssertionError("malformed discount payload was accepted")
         finally:
             orders.httpx.AsyncClient = original_client
             orders.db.save_order = original_save
