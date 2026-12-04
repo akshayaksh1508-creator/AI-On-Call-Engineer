@@ -1381,8 +1381,6 @@ def _run_fault_into_state(
                 elapsed_s=t_total,
                 t_sec=t_total,
                 message=f"{prefix} in {t_total:.2f}s: {esc_detail}",
-                metric_error_rate=round(peak * 0.95, 4),
-                metric_measured=metric_is_measured,
                 verdict=verdict_label,
                 tokens=tokens_used,
                 cost_usd=cost_usd,
@@ -2024,8 +2022,13 @@ async function openEvidence(evId) {
   }
 }
 
-function renderGraph(series) {
+function renderGraph(series, verdict) {
   const svg = document.getElementById("metric-svg");
+  if (verdict && verdict.includes("Escalated")) {
+    svg.innerHTML = '<rect x="0" y="0" width="700" height="245" rx="12" fill="#fff7ed"/>' +
+      '<text x="350" y="122" text-anchor="middle" fill="#9a3412" font-size="18" font-weight="700">Escalated, awaiting human approval</text>';
+    return;
+  }
   const w = 700, h = 245, padL = 58, padR = 92, padT = 38, padB = 38;
   const isDark = document.body.classList.contains("dark");
   const axisColor = isDark ? "#cbd5e1" : "#1e293b";
@@ -2274,7 +2277,7 @@ async function refreshState() {
     remEl.textContent = "Run a scenario to view PR/rollback record and postmortem summary...";
   }
 
-  renderGraph(st.metric_series);
+  renderGraph(st.metric_series, st.verdict);
 }
 
 loadFaults();
